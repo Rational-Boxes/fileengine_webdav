@@ -34,6 +34,9 @@ std::vector<std::string> splitString(const std::string& str, char delimiter);
 std::string trim(const std::string& str);
 std::string urlDecode(const std::string& encoded);
 std::string urlEncode(const std::string& decoded);
+// A decoded path ("/a b/.~lock.x#") as the URI path a WebDAV href must be
+// ("/a%20b/.~lock.x%23"): every segment percent-encoded, the '/' kept.
+std::string encodePath(const std::string& decoded);
 
 // Utility functions for authentication
 std::string generateDigestHash(const std::string& username, const std::string& realm, const std::string& password);

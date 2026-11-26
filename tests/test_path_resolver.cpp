@@ -114,3 +114,20 @@ TEST_F(PathResolverTest, ListDirectoryFailureReturnsNullopt) {
 
     EXPECT_FALSE(resolver_->resolvePath("/anything", auth()).has_value());
 }
+
+TEST_F(PathResolverTest, RemovingASubtreeDropsEverythingCachedBelowItAndNothingBeside) {
+    resolver_->createPathMapping("/a", "uid-a", "default");
+    resolver_->createPathMapping("/a/b", "uid-b", "default");
+    resolver_->createPathMapping("/a/b/c.txt", "uid-c", "default");
+    resolver_->createPathMapping("/ab", "uid-ab", "default");          // a sibling sharing the prefix
+    resolver_->createPathMapping("/a/b", "uid-other-tenant", "other");  // another tenant's same path
+    resolver_->removePathSubtree("/a/", "default");
+    EXPECT_EQ(resolver_->resolvePathToUUID("/a", "default"), "");
+    EXPECT_EQ(resolver_->resolvePathToUUID("/a/b", "default"), "");
+    EXPECT_EQ(resolver_->resolvePathToUUID("/a/b/c.txt", "default"), "");
+    EXPECT_EQ(resolver_->resolvePathToUUID("/ab", "default"), "uid-ab");
+    EXPECT_EQ(resolver_->resolvePathToUUID("/a/b", "other"), "uid-other-tenant");
+    EXPECT_EQ(resolver_->resolveUUIDToPath("uid-c", "default"), "");
+    resolver_->removePathSubtree("/", "default");                      // never the whole cache
+    EXPECT_EQ(resolver_->resolvePathToUUID("/ab", "default"), "uid-ab");
+}

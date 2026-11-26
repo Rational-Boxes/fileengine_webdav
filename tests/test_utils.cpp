@@ -91,6 +91,16 @@ TEST(UrlEncode, EscapesReservedKeepsUnreserved) {
     EXPECT_EQ(urlEncode("safe-_.~AZ09"), "safe-_.~AZ09");
 }
 
+TEST(EncodePath, EncodesEachSegmentAndKeepsTheSlashes) {
+    // The case that broke GVFS (Thunar): a LibreOffice lock file's '#'.
+    EXPECT_EQ(encodePath("/docs/.~lock.report.odt#"), "/docs/.~lock.report.odt%23");
+    EXPECT_EQ(encodePath("/My Folder/50% off?.txt"), "/My%20Folder/50%25%20off%3F.txt");
+    EXPECT_EQ(encodePath("/Plan \xC3\xBC.txt"), "/Plan%20%C3%BC.txt");   // UTF-8 bytes
+    EXPECT_EQ(encodePath("/"), "/");
+    EXPECT_EQ(encodePath("/a/b/"), "/a/b/");
+    EXPECT_EQ(urlDecode(encodePath("/x #y/z&w")), "/x #y/z&w");
+}
+
 TEST(UrlCodec, RoundTrips) {
     const std::string raw = "hello world/?&=:@";
     EXPECT_EQ(urlDecode(urlEncode(raw)), raw);

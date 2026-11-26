@@ -85,6 +85,20 @@ std::string urlEncode(const std::string& decoded) {
     return escaped.str();
 }
 
+std::string encodePath(const std::string& decoded) {
+    std::string out;
+    out.reserve(decoded.size() + 16);
+    size_t start = 0;
+    while (true) {
+        size_t slash = decoded.find('/', start);
+        out += urlEncode(decoded.substr(start, slash == std::string::npos ? std::string::npos : slash - start));
+        if (slash == std::string::npos) break;
+        out += '/';
+        start = slash + 1;
+    }
+    return out;
+}
+
 namespace {
 // MD5 of the input rendered as LOWERCASE hex. RFC 2617 requires the HA1/HA2 and
 // the response digest to be lowercase hex — uppercase (Poco NumberFormatter's
