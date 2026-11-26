@@ -226,6 +226,22 @@ bool PathResolver::removePathMapping(const std::string& raw_path, const std::str
     return true;
 }
 
+void PathResolver::removePathSubtree(const std::string& raw_path, const std::string& tenant) {
+    const std::string path = normalizePath(raw_path);
+    if (path == "/" || path.empty()) return;            // never the whole cache by accident
+    const std::string key = getCacheKey(path, tenant);
+    const std::string below = key + "/";
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = path_to_uuid_map_.begin(); it != path_to_uuid_map_.end();) {
+        if (it->first == key || it->first.compare(0, below.size(), below) == 0) {
+            uuid_to_path_map_.erase(getCacheKey(it->second, tenant));
+            it = path_to_uuid_map_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 bool PathResolver::pathExists(const std::string& path, const std::string& tenant) {
     return !resolvePathToUUID(path, tenant).empty();
 }

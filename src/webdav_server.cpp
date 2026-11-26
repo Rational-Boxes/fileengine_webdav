@@ -83,6 +83,15 @@ std::string makeEtag(std::int64_t modified_at, std::int64_t size) {
     return os.str();
 }
 
+// The href for a decoded path. RFC 4918 §8.3: an href is a URI, so a name's
+// reserved characters must be percent-encoded. Emitting them raw broke real
+// clients: GVFS (Thunar, Nautilus) read the '#' of a LibreOffice lock file
+// ".~lock.report.odt#" as a fragment, saw ".~lock.report.odt", and its DELETE
+// of that name was a 404. Spaces, '%', '?' and non-ASCII names were the same.
+std::string hrefFor(const std::string& path) {
+    return webdav::encodePath(path);
+}
+
 // Escape a string for safe inclusion in XML text/attribute content, preventing
 // response/XML injection via paths or node names reflected into PROPFIND/
 // PROPPATCH multistatus bodies. (Security review M5.)
@@ -102,38 +111,29 @@ std::string xmlEscape(const std::string& in) {
     return out;
 }
 
-// Recursively delete a directory tree: depth-first remove all children (files
-// directly, sub-directories via recursion), then the directory itself. The core
-// RemoveDirectory refuses a non-empty directory, so WebDAV DELETE on a
-// collection must clear it first. Returns false and sets `err` on the first
-// failure.
-bool removeTreeRecursive(GRPCClientWrapper* grpc,
-                         const std::string& dir_uid,
-                         const fileengine_rpc::AuthenticationContext& auth,
-                         std::string& err) {
-    fileengine_rpc::ListDirectoryRequest lr;
-    lr.set_uid(dir_uid);
-    *lr.mutable_auth() = auth;
-    auto listing = grpc->listDirectory(lr);
-    if (!listing.success()) { err = listing.error(); return false; }
-
-    for (const auto& entry : listing.entries()) {
-        if (entry.type() == fileengine_rpc::DIRECTORY) {
-            if (!removeTreeRecursive(grpc, entry.uid(), auth, err)) return false;
-        } else {
-            fileengine_rpc::RemoveFileRequest rf;
-            rf.set_uid(entry.uid());
-            *rf.mutable_auth() = auth;
-            auto rr = grpc->removeFile(rf);
-            if (!rr.success()) { err = rr.error(); return false; }
-        }
+// Soft-delete one node: RemoveFile for a file, RemoveDirectory for a
+// collection. ONE call for a collection, not a walk: the core soft-deletes a
+// non-empty folder as a single node and hides its subtree by reachability, so
+// an Undelete of the folder (the web UI's "Show deleted" -> Undelete) brings
+// back everything that was in it. Walking the tree first — what this bridge
+// used to do, when RemoveDirectory still refused a non-empty folder — flagged
+// every child deleted on its own, and restoring the folder then restored an
+// empty folder. It also left a half-deleted tree on a mid-walk failure.
+bool softDelete(GRPCClientWrapper* grpc, const std::string& uid, bool is_dir,
+                const fileengine_rpc::AuthenticationContext& auth, std::string& err) {
+    if (is_dir) {
+        fileengine_rpc::RemoveDirectoryRequest rd;
+        rd.set_uid(uid);
+        *rd.mutable_auth() = auth;
+        auto r = grpc->removeDirectory(rd);
+        if (!r.success()) { err = r.error(); return false; }
+        return true;
     }
-
-    fileengine_rpc::RemoveDirectoryRequest rd;
-    rd.set_uid(dir_uid);
-    *rd.mutable_auth() = auth;
-    auto rdr = grpc->removeDirectory(rd);
-    if (!rdr.success()) { err = rdr.error(); return false; }
+    fileengine_rpc::RemoveFileRequest rf;
+    rf.set_uid(uid);
+    *rf.mutable_auth() = auth;
+    auto r = grpc->removeFile(rf);
+    if (!r.success()) { err = r.error(); return false; }
     return true;
 }
 }  // namespace
@@ -660,42 +660,26 @@ void WebDAVRequestHandler::handleDelete(Poco::Net::HTTPServerRequest& request, P
         return;
     }
 
-    // Delete based on type. Collections are removed recursively (the core's
-    // RemoveDirectory refuses a non-empty directory), per RFC 4918 §9.6.
-    if (stat_resp.info().type() == fileengine_rpc::DIRECTORY) {
-        std::string err;
-        if (!removeTreeRecursive(grpc_client_.get(), resource_uuid, auth_ctx, err)) {
-            webdav::errorLog("Failed to delete directory tree: " + err);
-            Poco::Net::HTTPResponse::HTTPStatus status = Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR;
-            if (err.find("permission") != std::string::npos) status = Poco::Net::HTTPResponse::HTTP_FORBIDDEN;
-            response.setStatus(status);
-            response.setReason("Delete Failed");
-            response.setContentType("text/plain");
-            std::ostream& ostr = response.send();
-            ostr << "Failed to delete directory: " << err;
-            return;
-        }
-    } else {
-        // It's a file, use RemoveFile
-        fileengine_rpc::RemoveFileRequest rm_req;
-        rm_req.set_uid(resource_uuid);
-        *rm_req.mutable_auth() = auth_ctx;
-
-        fileengine_rpc::RemoveFileResponse rm_resp = grpc_client_->removeFile(rm_req);
-
-        if (!rm_resp.success()) {
-            webdav::errorLog("Failed to delete file: " + rm_resp.error());
-            response.setStatus(Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR);
-            response.setReason("Internal Server Error");
-            response.setContentType("text/plain");
-            std::ostream& ostr = response.send();
-            ostr << "Failed to delete file: " << rm_resp.error();
-            return;
-        }
+    // A soft delete either way (RFC 4918 §9.6: DELETE on a collection acts on
+    // its members too — here by reachability, so it is undone in one step).
+    const bool is_dir = stat_resp.info().type() == fileengine_rpc::DIRECTORY;
+    std::string err;
+    if (!softDelete(grpc_client_.get(), resource_uuid, is_dir, auth_ctx, err)) {
+        webdav::errorLog(std::string("Failed to delete ") + (is_dir ? "directory" : "file") + ": " + err);
+        Poco::Net::HTTPResponse::HTTPStatus status = Poco::Net::HTTPResponse::HTTP_INTERNAL_SERVER_ERROR;
+        if (err.find("permission") != std::string::npos) status = Poco::Net::HTTPResponse::HTTP_FORBIDDEN;
+        response.setStatus(status);
+        response.setReason("Delete Failed");
+        response.setContentType("text/plain");
+        std::ostream& ostr = response.send();
+        ostr << "Failed to delete " << (is_dir ? "directory" : "file") << ": " << err;
+        return;
     }
 
-    // Remove path mapping from cache
-    path_resolver_->removePathMapping(path, tenant);
+    // Drop the cached path AND everything cached below it: a child of a
+    // soft-deleted folder keeps its own row, so its stale mapping would
+    // otherwise survive the verify-on-hit Stat.
+    path_resolver_->removePathSubtree(path, tenant);
 
     response.setStatus(Poco::Net::HTTPResponse::HTTP_NO_CONTENT);
     response.setReason("No Content");
@@ -795,7 +779,7 @@ void WebDAVRequestHandler::handlePropfind(Poco::Net::HTTPServerRequest& request,
             ostr << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
             ostr << "<D:multistatus xmlns:D=\"DAV:\">\n";
             ostr << "  <D:response>\n";
-            ostr << "    <D:href>" << xmlEscape(path) << "</D:href>\n";
+            ostr << "    <D:href>" << xmlEscape(hrefFor(path)) << "</D:href>\n";
             ostr << "    <D:propstat>\n";
             ostr << "      <D:prop>\n";
             ostr << "        <D:displayname>" << xmlEscape(info.name()) << "</D:displayname>\n";
@@ -853,7 +837,7 @@ void WebDAVRequestHandler::handlePropfind(Poco::Net::HTTPServerRequest& request,
         ostr << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
         ostr << "<D:multistatus xmlns:D=\"DAV:\">\n";
         ostr << "  <D:response>\n";
-        ostr << "    <D:href>" << xmlEscape(path) << "</D:href>\n";
+        ostr << "    <D:href>" << xmlEscape(hrefFor(path)) << "</D:href>\n";
         ostr << "    <D:propstat>\n";
         ostr << "      <D:prop>\n";
         ostr << "        <D:displayname>" << xmlEscape(path.empty() || path == "/" ? "Root Directory" : path.substr(path.find_last_of('/') + 1)) << "</D:displayname>\n";
@@ -908,7 +892,7 @@ void WebDAVRequestHandler::handlePropfind(Poco::Net::HTTPServerRequest& request,
 
     // Add the requested directory itself
     ostr << "  <D:response>\n";
-    ostr << "    <D:href>" << xmlEscape(path) << "</D:href>\n";
+    ostr << "    <D:href>" << xmlEscape(hrefFor(path)) << "</D:href>\n";
     ostr << "    <D:propstat>\n";
     ostr << "      <D:prop>\n";
     ostr << "        <D:displayname>" << xmlEscape(path.empty() || path == "/" ? "Root Directory" : path.substr(path.find_last_of('/') + 1)) << "</D:displayname>\n";
@@ -927,7 +911,7 @@ void WebDAVRequestHandler::handlePropfind(Poco::Net::HTTPServerRequest& request,
         std::string entry_path = path.empty() || path == "/" ? "/" + entry.name() : path + "/" + entry.name();
 
         ostr << "  <D:response>\n";
-        ostr << "    <D:href>" << xmlEscape(entry_path) << "</D:href>\n";
+        ostr << "    <D:href>" << xmlEscape(hrefFor(entry_path)) << "</D:href>\n";
         ostr << "    <D:propstat>\n";
         ostr << "      <D:prop>\n";
         ostr << "        <D:displayname>" << xmlEscape(entry.name()) << "</D:displayname>\n";
@@ -1002,7 +986,7 @@ void WebDAVRequestHandler::handleProppatch(Poco::Net::HTTPServerRequest& request
     ostr << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
     ostr << "<D:multistatus xmlns:D=\"DAV:\">\n";
     ostr << "  <D:response>\n";
-    ostr << "    <D:href>" << xmlEscape(path) << "</D:href>\n";
+    ostr << "    <D:href>" << xmlEscape(hrefFor(path)) << "</D:href>\n";
     ostr << "    <D:propstat>\n";
     ostr << "      <D:prop>\n";
     ostr << "        <D:displayname/>\n";
@@ -1063,18 +1047,8 @@ bool WebDAVRequestHandler::prepareDestination(Poco::Net::HTTPServerRequest& requ
         *sr.mutable_auth() = auth_ctx;
         auto st = grpc_client_->stat(sr);
         bool is_dir = st.success() && st.info().type() == fileengine_rpc::DIRECTORY;
-        bool ok;
         std::string err;
-        if (is_dir) {
-            ok = removeTreeRecursive(grpc_client_.get(), *existing, auth_ctx, err);
-        } else {
-            fileengine_rpc::RemoveFileRequest rr;
-            rr.set_uid(*existing);
-            *rr.mutable_auth() = auth_ctx;
-            auto r = grpc_client_->removeFile(rr);
-            ok = r.success();
-            err = r.error();
-        }
+        const bool ok = softDelete(grpc_client_.get(), *existing, is_dir, auth_ctx, err);
         if (!ok) {
             auto status = (err.find("permission") != std::string::npos)
                               ? Poco::Net::HTTPResponse::HTTP_FORBIDDEN
@@ -1082,7 +1056,7 @@ bool WebDAVRequestHandler::prepareDestination(Poco::Net::HTTPServerRequest& requ
             sendErr(status, "Overwrite Failed", "Could not overwrite destination: " + err);
             return false;
         }
-        path_resolver_->removePathMapping(dest_path, tenant);
+        path_resolver_->removePathSubtree(dest_path, tenant);
     }
     return true;
 }
@@ -1398,7 +1372,9 @@ void WebDAVRequestHandler::handleMove(Poco::Net::HTTPServerRequest& request, Poc
     }
 
     // Keep the path cache consistent (uid is unchanged by rename/move).
-    path_resolver_->removePathMapping(source_path, tenant);
+    // The subtree moved with it: entries cached under the old path would still
+    // pass verify-on-hit (it checks only the name) and resolve to the moved node.
+    path_resolver_->removePathSubtree(source_path, tenant);
     path_resolver_->createPathMapping(dest_path, source_uid, tenant);
 
     webdav::debugLog("handleMove: completed '" + source_path + "' -> '" + dest_path + "'");
@@ -1505,7 +1481,7 @@ void WebDAVRequestHandler::handleLock(Poco::Net::HTTPServerRequest& request, Poc
     ostr << "        <D:href>" << xmlEscape(token) << "</D:href>\n";
     ostr << "      </D:locktoken>\n";
     ostr << "      <D:lockroot>\n";
-    ostr << "        <D:href>" << xmlEscape(path) << "</D:href>\n";
+    ostr << "        <D:href>" << xmlEscape(hrefFor(path)) << "</D:href>\n";
     ostr << "      </D:lockroot>\n";
     ostr << "      <D:owner>\n";
     ostr << "        <D:href>" << xmlEscape(user) << "</D:href>\n";

@@ -55,6 +55,10 @@ public:
     // Remove a path-to-UUID mapping
     bool removePathMapping(const std::string& path, const std::string& tenant);
 
+    // Remove `path` and every cached path below it ("/a" drops "/a/b", "/a/b/c",
+    // never "/ab"). For DELETE, an overwrite, and the source of a MOVE.
+    void removePathSubtree(const std::string& path, const std::string& tenant);
+
     // Check if a path exists
     bool pathExists(const std::string& path, const std::string& tenant);
 
