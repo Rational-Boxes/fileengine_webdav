@@ -1701,6 +1701,11 @@ bool WebDAVRequestHandler::authenticateUser(Poco::Net::HTTPServerRequest& reques
             }
             roles = info.roles;
             hardening_->putCachedRoles(uid, tenant, roles);
+        } else {
+            // A cache entry written before the reserved-name rule (S1) may still
+            // carry system_admin; re-filter so it stops conferring it now, not
+            // when the entry expires. Idempotent over a fresh entry.
+            roles = finishTenantRoles(std::move(roles));
         }
 
         // Origin/session gate (§14): allow on the trusted LAN OR with a live Web-UI
