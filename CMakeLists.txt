@@ -173,6 +173,7 @@ add_executable(webdav_tests
     tests/test_path_resolver.cpp
     tests/test_tenant_state_policy.cpp
     tests/test_webdav_server.cpp
+    tests/test_webdav_hardening.cpp
     ${WEBDAV_TEST_SRCS}
 )
 target_link_libraries(webdav_tests

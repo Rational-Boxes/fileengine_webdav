@@ -1700,12 +1700,26 @@ bool WebDAVRequestHandler::authenticateUser(Poco::Net::HTTPServerRequest& reques
                 return false;
             }
             roles = info.roles;
-            hardening_->putCachedRoles(uid, tenant, roles);
+            // A role-less answer is not cached: it is refused below, and caching
+            // it would keep a re-invited person out for the whole role-cache TTL.
+            if (webdav::rolesAdmitTenant(roles)) hardening_->putCachedRoles(uid, tenant, roles);
         } else {
             // A cache entry written before the reserved-name rule (S1) may still
             // carry system_admin; re-filter so it stops conferring it now, not
             // when the entry expires. Idempotent over a fresh entry.
             roles = finishTenantRoles(std::move(roles));
+        }
+        // No role in this tenant = not a member of it (the suspend contract's own
+        // definition). Refused HERE rather than forwarded: the core is
+        // read-by-default, so a role-less identity would still read the tree.
+        // This is what closes the verify-cache window after a suspension —
+        // ldap_manager removes the roles and deletes webdav:roles:{tenant}:{uid},
+        // so the next request's live lookup comes back empty even while the
+        // key:secret verdict is still cached.
+        if (!webdav::rolesAdmitTenant(roles)) {
+            webdav::warnLog("authenticateUser: uid=" + uid + " holds no role in tenant=" + tenant +
+                            " — refused");
+            return false;
         }
 
         // Origin/session gate (§14): allow on the trusted LAN OR with a live Web-UI

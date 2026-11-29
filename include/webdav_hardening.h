@@ -16,6 +16,7 @@
 #ifndef WEBDAV_HARDENING_H
 #define WEBDAV_HARDENING_H
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -61,18 +62,34 @@ bool ipMatchesForSession(const std::string& member_ip, const std::string& reques
 
 enum class GateDecision { Allow, Deny };
 
+// Membership in a tenant is holding a role there. A role-less identity must not
+// reach the core, which is read-by-default and would hand it the tenant's tree.
+inline bool rolesAdmitTenant(const std::vector<std::string>& roles) { return !roles.empty(); }
+
 // Credential verification (calls ldap_manager's internal verify, cached) + the
 // origin-aware session gate (reads the Redis presence set http_bridge writes).
 class WebdavHardening {
 public:
+    // ldap_manager's /internal/service-cred/verify, as a seam: true + out_uid
+    // when the key:secret is live for (tenant, scope "webdav").
+    using RemoteVerify = std::function<bool(const std::string& key_id, const std::string& secret,
+                                            const std::string& tenant,
+                                            const std::string& source_ip, std::string& out_uid)>;
+    using Clock = std::function<long()>;   // Unix seconds
+
     explicit WebdavHardening(HardeningConfig cfg);
+    // Test seam: the verify call and the clock replaced (Redis is untouched).
+    WebdavHardening(HardeningConfig cfg, RemoteVerify verify, Clock clock = nullptr);
     ~WebdavHardening();
 
     const HardeningConfig& config() const { return cfg_; }
 
     // Verify a Basic key:secret (§15). True + fills out_uid on success; cached for
     // verify_cache_ttl seconds so a PROPFIND storm is one round-trip. `tenant` is
-    // the host-derived tenant; scope is always "webdav".
+    // the host-derived tenant; scope is always "webdav". The cache entry is keyed
+    // on (key_id, secret, tenant) and is NOT extended by hits, so a credential
+    // purged in ldap_manager stops at most verify_cache_ttl after it was last
+    // verified remotely. Refusals are never cached.
     bool verifyCredential(const std::string& key_id, const std::string& secret,
                           const std::string& tenant, const std::string& source_ip,
                           std::string& out_uid);
@@ -100,7 +117,12 @@ public:
 private:
     struct CacheEntry { std::string uid; long expiry; };
     std::mutex cache_mtx_;
-    std::map<std::string, CacheEntry> verify_cache_;  // key = key_id + '\0' + secret
+    std::map<std::string, CacheEntry> verify_cache_;  // key = key_id \0 secret \0 tenant
+    RemoteVerify remote_verify_;
+    Clock clock_;
+    bool remoteVerify(const std::string& key_id, const std::string& secret,
+                      const std::string& tenant, const std::string& source_ip,
+                      std::string& out_uid);
 
     std::mutex redis_mtx_;
     redisContext* ctx_ = nullptr;
