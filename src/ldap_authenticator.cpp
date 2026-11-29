@@ -204,6 +204,17 @@ UserInfo LDAPAuthenticator::lookupUser(const std::string& username, const std::s
     // elsewhere; here we only resolve the uid's DN + group-membership roles via the
     // service connection. Mirrors authenticateUser's search + role extraction, minus
     // the user-bind.
+    //
+    // A tenant is REQUIRED. extractRolesFromGroups with no tenant searches the
+    // whole of ou=tenants and returns the union of every tenant's groups; that
+    // is never a valid answer for a request, which always acts in one tenant.
+    // The request path always passes one (host-derived, "default" fallback,
+    // verified against the credential) — this makes it impossible to forget.
+    if (tenant.empty()) {
+        webdav::errorLog("LDAPAuthenticator::lookupUser: refusing a role lookup with no tenant for " +
+                         username);
+        return { "", "", {}, "", false };
+    }
     std::lock_guard<std::mutex> lock(ldap_mutex_);
     LDAP* ld = connectToLDAP();
     if (!ld) {
@@ -403,17 +414,29 @@ std::string LDAPAuthenticator::tenantRoleBase(const std::string& tenant,
 // tenant-scoped branch — the one every key:secret session takes, since roles
 // are resolved within the tenant the credential is bound to — returned early
 // and skipped it. Tenant admins on WebDAV then reached the core with no admin
-// role at all. The global `system_admin` is NOT granted here; a platform
-// operator gets it only via a group literally named `system_admin`.
+// role at all. The global `system_admin` is NOT granted here, and no tenant
+// group confers it either (below).
+//
+// Reserved names are stripped FIRST (PLAN_security_and_function_gaps.md S1,
+// the rule shared with http_bridge and ldap_manager's tenant_access.py):
+// system_* in any case or spacing — §6.2's second layer, since the search is
+// scoped by directory LAYOUT and layout is configuration — plus tenant_admin,
+// erasure_admin and accountability_reader, which a tenant group can only
+// forge. Then the alias, so the DERIVED tenant_admin survives. Idempotent, so
+// it is also re-applied over a role-cache hit.
 std::vector<std::string> finishTenantRoles(std::vector<std::string> roles) {
+    for (const auto& r : roles) {
+        if (fileengine::tenant_roles::isReservedDirectoryRole(r))
+            webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: stripped reserved role '" +
+                             r + "' — a tenant's directory cannot confer it");
+    }
+    roles = fileengine::tenant_roles::stripReservedDirectoryRoles(roles);
     if (std::find(roles.begin(), roles.end(), "administrators") != roles.end() &&
         std::find(roles.begin(), roles.end(), "tenant_admin") == roles.end()) {
         roles.push_back("tenant_admin");
         webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: mapped 'administrators' group -> 'tenant_admin' role");
     }
-    // §6.2's second layer: the search is scoped by directory LAYOUT, and layout
-    // is configuration — a system_* group misplaced in a tenant OU is stripped.
-    return fileengine::tenant_roles::stripDeploymentRoles(roles);
+    return roles;
 }
 
 std::vector<std::string> LDAPAuthenticator::extractRolesFromGroups(LDAP* ld,

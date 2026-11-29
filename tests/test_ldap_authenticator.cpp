@@ -127,3 +127,45 @@ TEST(FinishTenantRoles, DeploymentTierGroupsAreStillStripped) {
     auto r = webdav::finishTenantRoles({"users", "system_admins"});
     EXPECT_EQ(std::find(r.begin(), r.end(), "system_admins"), r.end());
 }
+
+// --- the shared reserved-name rule (PLAN_security_and_function_gaps.md S1) ---
+// This door already stripped system_* by byte prefix. The rule is now the one
+// every service shares (tenant_role_policy.h / ldap_manager tenant_access.py):
+// system_* in any case or spacing, plus the core-only names a tenant group may
+// only forge — and the derived tenant_admin must survive the strip.
+
+TEST(FinishTenantRoles, ReservedNamesInAnySpellingConferNothing) {
+    auto r = webdav::finishTenantRoles(
+        {"users", "system_admin", "System_Admin", " system_owner ", "erasure_admin",
+         "accountability_reader"});
+    EXPECT_EQ(r, (std::vector<std::string>{"users"}));
+}
+
+TEST(FinishTenantRoles, AForgedTenantAdminGroupConfersNothing) {
+    // A group literally named tenant_admin is a forgery; only administrators
+    // derives the role.
+    auto r = webdav::finishTenantRoles({"users", "tenant_admin"});
+    EXPECT_EQ(std::find(r.begin(), r.end(), "tenant_admin"), r.end());
+}
+
+TEST(FinishTenantRoles, TheDerivedTenantAdminSurvivesTheStrip) {
+    // Strip FIRST, alias after: otherwise the full rule would remove the very
+    // role administrators is mapped to.
+    auto r = webdav::finishTenantRoles({"administrators", "system_admin"});
+    EXPECT_NE(std::find(r.begin(), r.end(), "tenant_admin"), r.end());
+    EXPECT_NE(std::find(r.begin(), r.end(), "administrators"), r.end());
+    EXPECT_EQ(std::find(r.begin(), r.end(), "system_admin"), r.end());
+}
+
+TEST(FinishTenantRoles, IsIdempotentSoCachedRolesCanBeReFiltered) {
+    // The Redis role cache may hold roles resolved before this fix; the request
+    // path re-runs finishTenantRoles over a cache hit. Re-running over an
+    // already-finished list must not change it.
+    auto once = webdav::finishTenantRoles({"users", "administrators"});
+    EXPECT_EQ(webdav::finishTenantRoles(once), once);
+    // ...and a stale cached entry carrying system_admin loses it.
+    auto stale = webdav::finishTenantRoles(std::vector<std::string>{"administrators", "tenant_admin",
+                                                                    "system_admin"});
+    EXPECT_EQ(std::find(stale.begin(), stale.end(), "system_admin"), stale.end());
+    EXPECT_EQ(std::count(stale.begin(), stale.end(), "tenant_admin"), 1);
+}
