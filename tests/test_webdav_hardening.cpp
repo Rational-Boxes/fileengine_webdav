@@ -1,0 +1,132 @@
+// Copyright (C) 2026 James Hickman
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// The key:secret verification cache, with ldap_manager's verify and the clock
+// replaced. A suspension (PLAN_security_and_function_gaps.md, Phase 2 §1)
+// purges the person's credentials; what this door owes it is that a purged
+// credential stops within WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS — and that the
+// cache never answers for a tenant the credential was not verified for.
+
+#include <gtest/gtest.h>
+
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "webdav_hardening.h"
+
+using webdav::HardeningConfig;
+using webdav::WebdavHardening;
+
+namespace {
+
+struct FakeLdapManager {
+    // (key_id, secret, tenant) triples ldap_manager would accept.
+    std::set<std::tuple<std::string, std::string, std::string>> valid;
+    int calls = 0;
+
+    WebdavHardening::RemoteVerify verify() {
+        return [this](const std::string& k, const std::string& s, const std::string& t,
+                      const std::string&, std::string& uid) {
+            ++calls;
+            if (!valid.count({k, s, t})) return false;
+            uid = "throwaway@rationalboxes.com";
+            return true;
+        };
+    }
+};
+
+struct FakeClock {
+    long now = 1000000;
+    WebdavHardening::Clock clock() { return [this] { return now; }; }
+};
+
+HardeningConfig cfg(int ttl = 60) {
+    HardeningConfig c;
+    c.verify_cache_ttl = ttl;
+    return c;
+}
+
+}  // namespace
+
+TEST(WebdavCredentialCache, AVerifiedCredentialIsCached) {
+    FakeLdapManager lm; FakeClock clk;
+    lm.valid.insert({"fesk_1", "fesks_1", "default"});
+    WebdavHardening h(cfg(), lm.verify(), clk.clock());
+    std::string uid;
+    ASSERT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+    EXPECT_EQ(uid, "throwaway@rationalboxes.com");
+    ASSERT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+    EXPECT_EQ(lm.calls, 1);
+}
+
+TEST(WebdavCredentialCache, ARevokedCredentialStopsWithinTheTtl) {
+    // The suspend path purges the credential in ldap_manager. A cache hit must
+    // not extend the entry, or a busy client would keep it alive indefinitely.
+    FakeLdapManager lm; FakeClock clk;
+    lm.valid.insert({"fesk_1", "fesks_1", "default"});
+    WebdavHardening h(cfg(60), lm.verify(), clk.clock());
+    std::string uid;
+    ASSERT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+    lm.valid.clear();                             // suspended: credential purged
+    clk.now += 30;
+    EXPECT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));  // cached
+    clk.now += 29;
+    EXPECT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));  // still < ttl
+    clk.now += 1;                                 // exactly ttl after the verify
+    EXPECT_FALSE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+}
+
+TEST(WebdavCredentialCache, TheCacheIsBoundToTheTenantItWasVerifiedFor) {
+    // ldap_manager binds a key to ONE tenant. A cache keyed on key+secret alone
+    // answered for any Host: verified once on acme's host, the same key was then
+    // accepted on default's — ldap_manager never asked.
+    FakeLdapManager lm; FakeClock clk;
+    lm.valid.insert({"fesk_1", "fesks_1", "acme"});
+    WebdavHardening h(cfg(), lm.verify(), clk.clock());
+    std::string uid;
+    ASSERT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "acme", "", uid));
+    EXPECT_FALSE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+    EXPECT_EQ(lm.calls, 2);
+}
+
+TEST(WebdavCredentialCache, ARefusalIsNotCached) {
+    FakeLdapManager lm; FakeClock clk;
+    WebdavHardening h(cfg(), lm.verify(), clk.clock());
+    std::string uid;
+    EXPECT_FALSE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+    lm.valid.insert({"fesk_1", "fesks_1", "default"});
+    EXPECT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+}
+
+TEST(WebdavCredentialCache, ZeroTtlAsksEveryTime) {
+    FakeLdapManager lm; FakeClock clk;
+    lm.valid.insert({"fesk_1", "fesks_1", "default"});
+    WebdavHardening h(cfg(0), lm.verify(), clk.clock());
+    std::string uid;
+    ASSERT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+    lm.valid.clear();
+    EXPECT_FALSE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+}
+
+TEST(WebdavTenantMembership, NoRolesInTheTenantIsNoAccess) {
+    // Membership in a tenant IS holding a role there (the suspend contract's
+    // "not a member" is exactly "no role there"). A role-less identity reaching
+    // the core would be handed read-by-default; within the verify-cache window
+    // after a suspension that is precisely who arrives.
+    EXPECT_FALSE(webdav::rolesAdmitTenant({}));
+    EXPECT_TRUE(webdav::rolesAdmitTenant({"users"}));
+}

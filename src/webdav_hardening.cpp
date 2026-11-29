@@ -92,7 +92,18 @@ HardeningConfig HardeningConfig::fromEnv() {
     return c;
 }
 
-WebdavHardening::WebdavHardening(HardeningConfig cfg) : cfg_(std::move(cfg)) {}
+WebdavHardening::WebdavHardening(HardeningConfig cfg) : cfg_(std::move(cfg)) {
+    remote_verify_ = [this](const std::string& k, const std::string& s, const std::string& t,
+                            const std::string& ip, std::string& uid) {
+        return remoteVerify(k, s, t, ip, uid);
+    };
+    clock_ = [] { return static_cast<long>(std::time(nullptr)); };
+}
+
+WebdavHardening::WebdavHardening(HardeningConfig cfg, RemoteVerify verify, Clock clock)
+    : cfg_(std::move(cfg)), remote_verify_(std::move(verify)), clock_(std::move(clock)) {
+    if (!clock_) clock_ = [] { return static_cast<long>(std::time(nullptr)); };
+}
 
 WebdavHardening::~WebdavHardening() {
 #ifdef WEBDAV_HAS_HIREDIS
@@ -103,19 +114,40 @@ WebdavHardening::~WebdavHardening() {
 bool WebdavHardening::verifyCredential(const std::string& key_id, const std::string& secret,
                                        const std::string& tenant, const std::string& source_ip,
                                        std::string& out_uid) {
-    if (cfg_.ldap_manager_url.empty() || cfg_.internal_secret.empty()) {
-        webdav::errorLog("verifyCredential: LDAP_MANAGER_URL / internal secret unset — cannot verify");
-        return false;
-    }
-    const std::string cacheKey = key_id + std::string(1, '\0') + secret;
-    const long now = static_cast<long>(std::time(nullptr));
+    // The TENANT is part of the key. ldap_manager binds a credential to one
+    // tenant; keyed on key+secret alone, one remote verify for acme's host was
+    // then honoured on any other tenant's host for the rest of the TTL.
+    const std::string nul(1, '\0');
+    const std::string cacheKey = key_id + nul + secret + nul + tenant;
+    const long now = clock_();
     {
         std::lock_guard<std::mutex> g(cache_mtx_);
         auto it = verify_cache_.find(cacheKey);
-        if (it != verify_cache_.end() && it->second.expiry > now) {
-            out_uid = it->second.uid;
-            return true;
+        if (it != verify_cache_.end()) {
+            if (it->second.expiry > now) {
+                out_uid = it->second.uid;
+                return true;   // expiry deliberately NOT extended
+            }
+            verify_cache_.erase(it);
         }
+    }
+    std::string uid;
+    if (!remote_verify_ || !remote_verify_(key_id, secret, tenant, source_ip, uid) || uid.empty())
+        return false;
+    out_uid = uid;
+    if (cfg_.verify_cache_ttl > 0) {
+        std::lock_guard<std::mutex> g(cache_mtx_);
+        verify_cache_[cacheKey] = {uid, now + cfg_.verify_cache_ttl};
+    }
+    return true;
+}
+
+bool WebdavHardening::remoteVerify(const std::string& key_id, const std::string& secret,
+                                   const std::string& tenant, const std::string& source_ip,
+                                   std::string& out_uid) {
+    if (cfg_.ldap_manager_url.empty() || cfg_.internal_secret.empty()) {
+        webdav::errorLog("verifyCredential: LDAP_MANAGER_URL / internal secret unset — cannot verify");
+        return false;
     }
     try {
         Poco::URI uri(cfg_.ldap_manager_url + "/internal/service-cred/verify");
@@ -151,10 +183,6 @@ bool WebdavHardening::verifyCredential(const std::string& key_id, const std::str
         const std::string uid = o->optValue<std::string>("uid", std::string());
         if (uid.empty()) return false;
         out_uid = uid;
-        {
-            std::lock_guard<std::mutex> g(cache_mtx_);
-            verify_cache_[cacheKey] = {uid, now + cfg_.verify_cache_ttl};
-        }
         return true;
     } catch (const std::exception& e) {
         webdav::warnLog(std::string("verifyCredential: ldap_manager call failed: ") + e.what());
