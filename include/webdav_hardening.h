@@ -32,6 +32,7 @@ struct HardeningConfig {
     std::string ldap_manager_url;    // LDAP_MANAGER_URL (e.g. http://127.0.0.1:8093)
     std::string internal_secret;     // SERVICE_CRED_INTERNAL_SECRET (falls back to MFA_INTERNAL_SECRET)
     int verify_cache_ttl = 60;       // WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS
+    int verify_cache_max = 4096;     // WEBDAV_CRED_VERIFY_CACHE_MAX (entries; 16..1000000)
     int role_cache_ttl = 300;        // WEBDAV_ROLE_CACHE_TTL_SECONDS (LDAP role-lookup cache)
 
     // --- origin/session gate (§14) ---
@@ -89,7 +90,9 @@ public:
     // the host-derived tenant; scope is always "webdav". The cache entry is keyed
     // on (key_id, secret, tenant) and is NOT extended by hits, so a credential
     // purged in ldap_manager stops at most verify_cache_ttl after it was last
-    // verified remotely. Refusals are never cached.
+    // verified remotely. Refusals are never cached. The cache holds at most
+    // verify_cache_max entries: expired ones are swept first, then the ones
+    // closest to expiry go. It stores a SHA-256 of the key, never the secret.
     bool verifyCredential(const std::string& key_id, const std::string& secret,
                           const std::string& tenant, const std::string& source_ip,
                           std::string& out_uid);
@@ -117,7 +120,11 @@ public:
 private:
     struct CacheEntry { std::string uid; long expiry; };
     std::mutex cache_mtx_;
-    std::map<std::string, CacheEntry> verify_cache_;  // key = key_id \0 secret \0 tenant
+    std::map<std::string, CacheEntry> verify_cache_;  // key = sha256(key_id \0 secret \0 tenant)
+    void insertVerifiedLocked(const std::string& key, CacheEntry entry, long now);
+public:
+    std::size_t verifyCacheSize();   // for tests
+private:
     RemoteVerify remote_verify_;
     Clock clock_;
     bool remoteVerify(const std::string& key_id, const std::string& secret,

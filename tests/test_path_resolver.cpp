@@ -18,6 +18,7 @@
 // ListDirectory RPC (matching each segment by name) and caches resolved
 // prefixes; it needs no database. We mock GRPCClientWrapper's listDirectory so
 // the whole test runs offline with a scripted directory tree.
+#include <cstdlib>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <utility>
@@ -130,4 +131,57 @@ TEST_F(PathResolverTest, RemovingASubtreeDropsEverythingCachedBelowItAndNothingB
     EXPECT_EQ(resolver_->resolveUUIDToPath("uid-c", "default"), "");
     resolver_->removePathSubtree("/", "default");                      // never the whole cache
     EXPECT_EQ(resolver_->resolvePathToUUID("/ab", "default"), "uid-ab");
+}
+
+// The path cache had no ceiling: every path any client ever resolved, in every
+// tenant, stayed in memory for the life of the process.
+TEST(PathResolverBounds, TheCacheKeepsAtMostItsCapAndDropsTheLeastRecentlyUsed) {
+    auto grpc = std::make_shared<MockGrpc>();
+    PathResolver r(grpc, 50);
+    for (int i = 0; i < 500; ++i)
+        r.createPathMapping("/f" + std::to_string(i), "uid-" + std::to_string(i), "acme");
+    EXPECT_LE(r.size(), 50u);
+    EXPECT_EQ(r.resolvePathToUUID("/f499", "acme"), "uid-499");
+    EXPECT_EQ(r.resolvePathToUUID("/f0", "acme"), "");
+    EXPECT_EQ(r.resolveUUIDToPath("uid-0", "acme"), "");      // the inverse went with it
+    EXPECT_EQ(r.resolveUUIDToPath("uid-499", "acme"), "/f499");
+}
+
+TEST(PathResolverBounds, AVerifiedHitKeepsAnEntryAlive) {
+    auto grpc = std::make_shared<MockGrpc>();
+    PathResolver r(grpc, 20);
+    r.createPathMapping("/hot", "uid-hot", "default");
+    fileengine_rpc::StatResponse st;
+    st.set_success(true);
+    st.mutable_info()->set_name("hot");
+    EXPECT_CALL(*grpc, stat(::testing::_)).WillRepeatedly(::testing::Return(st));
+    for (int i = 0; i < 100; ++i) {
+        r.createPathMapping("/cold" + std::to_string(i), "c" + std::to_string(i), "default");
+        ASSERT_EQ(r.resolvePath("/hot", auth()).value_or("<none>"), "uid-hot");
+    }
+    EXPECT_LE(r.size(), 20u);
+    EXPECT_EQ(r.resolvePathToUUID("/hot", "default"), "uid-hot");
+}
+
+TEST(PathResolverBounds, AMovedOrReplacedUidLeavesNoStaleInverse) {
+    auto grpc = std::make_shared<MockGrpc>();
+    PathResolver r(grpc, 100);
+    const std::size_t base = r.size();               // the root mappings
+    r.createPathMapping("/a.txt", "uid-1", "t");
+    r.createPathMapping("/b.txt", "uid-1", "t");     // moved
+    EXPECT_EQ(r.resolvePathToUUID("/a.txt", "t"), "");
+    EXPECT_EQ(r.resolveUUIDToPath("uid-1", "t"), "/b.txt");
+    r.createPathMapping("/b.txt", "uid-2", "t");     // overwritten with a new uid
+    EXPECT_EQ(r.resolveUUIDToPath("uid-1", "t"), "");
+    EXPECT_EQ(r.resolveUUIDToPath("uid-2", "t"), "/b.txt");
+    EXPECT_EQ(r.size(), base + 1);
+}
+
+TEST(PathResolverBounds, TheCapComesFromTheEnvironmentAndIsClamped) {
+    setenv("WEBDAV_PATH_CACHE_MAX", "5", 1);
+    EXPECT_EQ(PathResolver::maxEntriesFromEnv(), 16u);
+    setenv("WEBDAV_PATH_CACHE_MAX", "abc", 1);
+    EXPECT_EQ(PathResolver::maxEntriesFromEnv(), 20000u);
+    unsetenv("WEBDAV_PATH_CACHE_MAX");
+    EXPECT_EQ(PathResolver::maxEntriesFromEnv(), 20000u);
 }

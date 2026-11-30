@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <sstream>
+#include <cstdlib>
 
 namespace webdav {
 
@@ -48,8 +49,23 @@ std::string normalizePath(const std::string& path) {
 }
 }  // namespace
 
-PathResolver::PathResolver(std::shared_ptr<GRPCClientWrapper> grpc_client)
-    : grpc_client_(grpc_client) {
+std::size_t PathResolver::maxEntriesFromEnv() {
+    const char* v = std::getenv("WEBDAV_PATH_CACHE_MAX");
+    long n = 20000;
+    if (v && *v) {
+        char* end = nullptr;
+        long parsed = std::strtol(v, &end, 10);
+        if (end && *end == '\0' && parsed > 0) n = parsed;
+    }
+    if (n < 16) n = 16;
+    if (n > 1000000) n = 1000000;
+    return static_cast<std::size_t>(n);
+}
+
+PathResolver::PathResolver(std::shared_ptr<GRPCClientWrapper> grpc_client,
+                           std::size_t max_entries)
+    : grpc_client_(grpc_client),
+      max_entries_(max_entries ? max_entries : maxEntriesFromEnv()) {
     // Initialize with in-memory storage instead of database
     // Initialize root path mapping for both "default" tenant and empty string (default tenant)
     createPathMapping("/", "", "default"); // Empty UUID represents root, "default" tenant
@@ -72,7 +88,11 @@ std::optional<std::string> PathResolver::resolvePath(
         auto it = path_to_uuid_map_.find(getCacheKey(path, tenant));
         if (it == path_to_uuid_map_.end() && !tenant.empty())
             it = path_to_uuid_map_.find(getCacheKey(path, ""));
-        if (it != path_to_uuid_map_.end()) { cached = it->second; have_cached = true; }
+        if (it != path_to_uuid_map_.end()) {
+            cached = it->second.uuid;
+            have_cached = true;
+            touchLocked(it);
+        }
     }
     if (have_cached) {
         // A cached uid can be stale: the node may have been deleted, renamed, or
@@ -149,14 +169,14 @@ std::string PathResolver::resolvePathToUUID(const std::string& raw_path, const s
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = path_to_uuid_map_.find(getCacheKey(path, tenant));
     if (it != path_to_uuid_map_.end()) {
-        return it->second;
+        return it->second.uuid;
     }
 
     // If not found and tenant is not empty, try with empty tenant (for default tenant)
     if (!tenant.empty()) {
         it = path_to_uuid_map_.find(getCacheKey(path, ""));
         if (it != path_to_uuid_map_.end()) {
-            return it->second;
+            return it->second.uuid;
         }
     }
 
@@ -164,7 +184,7 @@ std::string PathResolver::resolvePathToUUID(const std::string& raw_path, const s
     if (tenant.empty()) {
         it = path_to_uuid_map_.find(getCacheKey(path, "default"));
         if (it != path_to_uuid_map_.end()) {
-            return it->second;
+            return it->second.uuid;
         }
     }
 
@@ -200,29 +220,38 @@ std::string PathResolver::resolveUUIDToPath(const std::string& uuid, const std::
 bool PathResolver::createPathMapping(const std::string& raw_path, const std::string& uuid, const std::string& tenant) {
     std::string path = normalizePath(raw_path);
     std::lock_guard<std::mutex> lock(mutex_);
-    std::string path_key = getCacheKey(path, tenant);
-    std::string uuid_key = getCacheKey(uuid, tenant);
+    const std::string path_key = getCacheKey(path, tenant);
+    const std::string uuid_key = getCacheKey(uuid, tenant);
 
-    path_to_uuid_map_[path_key] = uuid;
+    // The uid was cached at another path (it moved): that entry is stale.
+    auto old_path = uuid_to_path_map_.find(uuid_key);
+    if (old_path != uuid_to_path_map_.end() && old_path->second != path) {
+        auto stale = path_to_uuid_map_.find(getCacheKey(old_path->second, tenant));
+        if (stale != path_to_uuid_map_.end()) eraseLocked(stale, tenant);
+    }
+
+    auto it = path_to_uuid_map_.find(path_key);
+    if (it != path_to_uuid_map_.end()) {
+        // Same path, maybe a new uid (an overwrite): drop the old inverse entry.
+        if (it->second.uuid != uuid) {
+            uuid_to_path_map_.erase(getCacheKey(it->second.uuid, tenant));
+            it->second.uuid = uuid;
+        }
+        touchLocked(it);
+    } else {
+        lru_.push_back(path_key);
+        path_to_uuid_map_.emplace(path_key, PathEntry{uuid, std::prev(lru_.end())});
+    }
     uuid_to_path_map_[uuid_key] = path;
-
+    evictLocked();
     return true;
 }
 
 bool PathResolver::removePathMapping(const std::string& raw_path, const std::string& tenant) {
     std::string path = normalizePath(raw_path);
     std::lock_guard<std::mutex> lock(mutex_);
-    std::string path_key = getCacheKey(path, tenant);
-    
-    auto path_it = path_to_uuid_map_.find(path_key);
-    if (path_it != path_to_uuid_map_.end()) {
-        std::string uuid = path_it->second;
-        std::string uuid_key = getCacheKey(uuid, tenant);
-        
-        path_to_uuid_map_.erase(path_it);
-        uuid_to_path_map_.erase(uuid_key);
-    }
-    
+    auto it = path_to_uuid_map_.find(getCacheKey(path, tenant));
+    if (it != path_to_uuid_map_.end()) eraseLocked(it, tenant);
     return true;
 }
 
@@ -234,11 +263,44 @@ void PathResolver::removePathSubtree(const std::string& raw_path, const std::str
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = path_to_uuid_map_.begin(); it != path_to_uuid_map_.end();) {
         if (it->first == key || it->first.compare(0, below.size(), below) == 0) {
-            uuid_to_path_map_.erase(getCacheKey(it->second, tenant));
-            it = path_to_uuid_map_.erase(it);
+            auto next = std::next(it);
+            eraseLocked(it, tenant);
+            it = next;
         } else {
             ++it;
         }
+    }
+}
+
+std::size_t PathResolver::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return path_to_uuid_map_.size();
+}
+
+void PathResolver::touchLocked(std::unordered_map<std::string, PathEntry>::iterator it) {
+    lru_.splice(lru_.end(), lru_, it->second.lru);   // iterators stay valid
+}
+
+void PathResolver::eraseLocked(std::unordered_map<std::string, PathEntry>::iterator it,
+                               const std::string& tenant) {
+    auto inv = uuid_to_path_map_.find(getCacheKey(it->second.uuid, tenant));
+    // Only drop the inverse if it still points back at this path.
+    const std::string& key = it->first;
+    const std::string path = key.substr(tenant.size() + 1);
+    if (inv != uuid_to_path_map_.end() && inv->second == path) uuid_to_path_map_.erase(inv);
+    lru_.erase(it->second.lru);
+    path_to_uuid_map_.erase(it);
+}
+
+void PathResolver::evictLocked() {
+    while (path_to_uuid_map_.size() > max_entries_ && !lru_.empty()) {
+        const std::string key = lru_.front();
+        auto it = path_to_uuid_map_.find(key);
+        if (it == path_to_uuid_map_.end()) { lru_.pop_front(); continue; }   // cannot happen
+        // The key is "<tenant>:<path>"; paths always begin with '/', so the
+        // tenant is everything before the first ":/".
+        const std::string tenant = key.substr(0, key.find(":/"));
+        eraseLocked(it, tenant);
     }
 }
 

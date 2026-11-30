@@ -15,10 +15,14 @@
 
 #include "webdav_hardening.h"
 
+#include <algorithm>
 #include <ctime>
+#include <vector>
 #include <sstream>
 
+#include <Poco/DigestEngine.h>
 #include <Poco/JSON/Object.h>
+#include <Poco/SHA2Engine.h>
 #include <Poco/JSON/Parser.h>
 #include <Poco/Net/HTTPClientSession.h>
 #include <Poco/Net/HTTPRequest.h>
@@ -69,6 +73,14 @@ HardeningConfig HardeningConfig::fromEnv() {
     c.internal_secret = webdav::getEnvOrDefault("SERVICE_CRED_INTERNAL_SECRET",
                             webdav::getEnvOrDefault("MFA_INTERNAL_SECRET", ""));
     c.verify_cache_ttl = std::stoi(webdav::getEnvOrDefault("WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS", "60"));
+    {
+        int m = 4096;
+        try { m = std::stoi(webdav::getEnvOrDefault("WEBDAV_CRED_VERIFY_CACHE_MAX", "4096")); }
+        catch (...) {}
+        if (m < 16) m = 16;
+        if (m > 1000000) m = 1000000;
+        c.verify_cache_max = m;
+    }
     c.role_cache_ttl = std::stoi(webdav::getEnvOrDefault("WEBDAV_ROLE_CACHE_TTL_SECONDS", "300"));
 
     std::string en = webdav::getEnvOrDefault("WEBDAV_IP_BINDING_ENABLED", "");
@@ -118,7 +130,9 @@ bool WebdavHardening::verifyCredential(const std::string& key_id, const std::str
     // tenant; keyed on key+secret alone, one remote verify for acme's host was
     // then honoured on any other tenant's host for the rest of the TTL.
     const std::string nul(1, '\0');
-    const std::string cacheKey = key_id + nul + secret + nul + tenant;
+    Poco::SHA2Engine sha(Poco::SHA2Engine::SHA_256);
+    sha.update(key_id + nul + secret + nul + tenant);
+    const std::string cacheKey = Poco::DigestEngine::digestToHex(sha.digest());
     const long now = clock_();
     {
         std::lock_guard<std::mutex> g(cache_mtx_);
@@ -137,9 +151,33 @@ bool WebdavHardening::verifyCredential(const std::string& key_id, const std::str
     out_uid = uid;
     if (cfg_.verify_cache_ttl > 0) {
         std::lock_guard<std::mutex> g(cache_mtx_);
-        verify_cache_[cacheKey] = {uid, now + cfg_.verify_cache_ttl};
+        insertVerifiedLocked(cacheKey, {uid, now + cfg_.verify_cache_ttl}, now);
     }
     return true;
+}
+
+void WebdavHardening::insertVerifiedLocked(const std::string& key, CacheEntry entry, long now) {
+    const std::size_t cap = static_cast<std::size_t>(cfg_.verify_cache_max > 0 ? cfg_.verify_cache_max : 1);
+    if (!verify_cache_.count(key) && verify_cache_.size() >= cap) {
+        for (auto it = verify_cache_.begin(); it != verify_cache_.end();)
+            it = (it->second.expiry <= now) ? verify_cache_.erase(it) : std::next(it);
+        // Still full of live entries: the ones closest to expiry go first. Each
+        // pass frees a tenth, so a sustained burst sweeps once per cap/10 inserts.
+        while (verify_cache_.size() >= cap) {
+            std::size_t drop = std::max<std::size_t>(1, cap / 10);
+            std::vector<std::pair<long, std::string>> order;
+            order.reserve(verify_cache_.size());
+            for (const auto& kv : verify_cache_) order.emplace_back(kv.second.expiry, kv.first);
+            std::nth_element(order.begin(), order.begin() + (drop - 1), order.end());
+            for (std::size_t i = 0; i < drop && i < order.size(); ++i) verify_cache_.erase(order[i].second);
+        }
+    }
+    verify_cache_[key] = std::move(entry);
+}
+
+std::size_t WebdavHardening::verifyCacheSize() {
+    std::lock_guard<std::mutex> g(cache_mtx_);
+    return verify_cache_.size();
 }
 
 bool WebdavHardening::remoteVerify(const std::string& key_id, const std::string& secret,
