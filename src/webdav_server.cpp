@@ -1606,6 +1606,16 @@ bool WebDAVRequestHandler::tenantAdmits(const std::string& tenant) {
     }
     {
         std::lock_guard<std::mutex> lk(mu);
+        // Bounded: this runs only after a credential verified for `tenant`, so
+        // it holds one entry per real tenant; the cap is a backstop. Expired
+        // entries go first; if every entry is still live, the cache restarts
+        // (each tenant then costs one state RPC again, nothing more).
+        constexpr std::size_t kMaxTenants = 1024;
+        if (!cache.count(tenant) && cache.size() >= kMaxTenants) {
+            for (auto it = cache.begin(); it != cache.end();)
+                it = (now >= it->second.until) ? cache.erase(it) : std::next(it);
+            if (cache.size() >= kMaxTenants) cache.clear();
+        }
         cache[tenant] = Entry{now + (admits ? 60 : 10), admits};
     }
     return admits;

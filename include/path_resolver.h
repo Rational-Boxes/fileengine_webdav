@@ -17,6 +17,8 @@
 #define PATH_RESOLVER_H
 
 #include <string>
+#include <cstddef>
+#include <list>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -28,7 +30,17 @@ namespace webdav {
 
 class PathResolver {
 public:
-    PathResolver(std::shared_ptr<GRPCClientWrapper> grpc_client);
+    // The cache keeps at most `max_entries` paths (all tenants together) and
+    // drops the least recently used beyond that. 0 = WEBDAV_PATH_CACHE_MAX from
+    // the environment (default 20000). Eviction is always safe: every reader in
+    // the request path goes through resolvePath, which re-walks on a miss.
+    explicit PathResolver(std::shared_ptr<GRPCClientWrapper> grpc_client,
+                          std::size_t max_entries = 0);
+
+    // Paths cached now, and the ceiling (for tests and the metrics endpoint).
+    std::size_t size() const;
+    std::size_t maxEntries() const { return max_entries_; }
+    static std::size_t maxEntriesFromEnv();
 
     // Resolve a path to a node UID, walking the tree from the root via gRPC
     // ListDirectory when the in-memory cache misses (using the request's auth
@@ -68,10 +80,21 @@ public:
 private:
     std::shared_ptr<GRPCClientWrapper> grpc_client_;
 
-    // In-memory storage for path-to-UUID mappings
-    std::unordered_map<std::string, std::string> path_to_uuid_map_; // path -> uuid
-    std::unordered_map<std::string, std::string> uuid_to_path_map_; // uuid -> path
+    // In-memory path cache, least recently used first in lru_. Every entry in
+    // path_to_uuid_map_ has exactly one node in lru_; uuid_to_path_map_ is its
+    // inverse and is kept in step, so neither can outgrow max_entries_.
+    struct PathEntry { std::string uuid; std::list<std::string>::iterator lru; };
+    std::unordered_map<std::string, PathEntry> path_to_uuid_map_;   // tenant:path -> uuid
+    std::unordered_map<std::string, std::string> uuid_to_path_map_; // tenant:uuid -> path
+    std::list<std::string> lru_;                                    // tenant:path keys, oldest first
+    std::size_t max_entries_;
     mutable std::mutex mutex_;
+
+    // All three take mutex_ already held.
+    void touchLocked(std::unordered_map<std::string, PathEntry>::iterator it);
+    void eraseLocked(std::unordered_map<std::string, PathEntry>::iterator it,
+                     const std::string& tenant);
+    void evictLocked();
 
     // Helper function to get tenant-specific cache key
     std::string getCacheKey(const std::string& path, const std::string& tenant);

@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <tuple>
@@ -120,6 +121,54 @@ TEST(WebdavCredentialCache, ZeroTtlAsksEveryTime) {
     ASSERT_TRUE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
     lm.valid.clear();
     EXPECT_FALSE(h.verifyCredential("fesk_1", "fesks_1", "default", "", uid));
+}
+
+// The cache had no ceiling: every distinct verified key (and every tenant it was
+// used on) stayed in memory until the same key came back after expiry.
+TEST(WebdavCredentialCache, TheCacheNeverHoldsMoreThanItsCap) {
+    FakeLdapManager lm; FakeClock clk;
+    HardeningConfig c = cfg(60);
+    c.verify_cache_max = 100;
+    for (int i = 0; i < 1000; ++i)
+        lm.valid.insert({"fesk_" + std::to_string(i), "s", "default"});
+    WebdavHardening h(c, lm.verify(), clk.clock());
+    std::string uid;
+    for (int i = 0; i < 1000; ++i) {
+        clk.now += 1;
+        ASSERT_TRUE(h.verifyCredential("fesk_" + std::to_string(i), "s", "default", "", uid));
+        ASSERT_LE(h.verifyCacheSize(), 100u);
+    }
+    // The newest is still served from the cache.
+    const int before = lm.calls;
+    ASSERT_TRUE(h.verifyCredential("fesk_999", "s", "default", "", uid));
+    EXPECT_EQ(lm.calls, before);
+}
+
+TEST(WebdavCredentialCache, ExpiredEntriesAreSweptBeforeLiveOnesGo) {
+    FakeLdapManager lm; FakeClock clk;
+    HardeningConfig c = cfg(60);
+    c.verify_cache_max = 20;
+    for (int i = 0; i < 40; ++i)
+        lm.valid.insert({"k" + std::to_string(i), "s", "default"});
+    WebdavHardening h(c, lm.verify(), clk.clock());
+    std::string uid;
+    for (int i = 0; i < 19; ++i) ASSERT_TRUE(h.verifyCredential("k" + std::to_string(i), "s", "default", "", uid));
+    clk.now += 61;                                // all 19 expire
+    ASSERT_TRUE(h.verifyCredential("k19", "s", "default", "", uid));   // 20th: not full yet
+    ASSERT_TRUE(h.verifyCredential("k20", "s", "default", "", uid));   // full: sweep the expired
+    EXPECT_EQ(h.verifyCacheSize(), 2u);
+    const int before = lm.calls;
+    ASSERT_TRUE(h.verifyCredential("k19", "s", "default", "", uid));
+    EXPECT_EQ(lm.calls, before);                  // a live entry survived the sweep
+}
+
+TEST(WebdavCredentialCache, ConfigCapIsClamped) {
+    setenv("WEBDAV_CRED_VERIFY_CACHE_MAX", "3", 1);
+    EXPECT_EQ(HardeningConfig::fromEnv().verify_cache_max, 16);
+    setenv("WEBDAV_CRED_VERIFY_CACHE_MAX", "nonsense", 1);
+    EXPECT_EQ(HardeningConfig::fromEnv().verify_cache_max, 4096);
+    unsetenv("WEBDAV_CRED_VERIFY_CACHE_MAX");
+    EXPECT_EQ(HardeningConfig::fromEnv().verify_cache_max, 4096);
 }
 
 TEST(WebdavTenantMembership, NoRolesInTheTenantIsNoAccess) {

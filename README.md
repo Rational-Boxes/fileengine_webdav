@@ -43,6 +43,15 @@ The service can be configured using environment variables or a configuration fil
   this instance), and `/poolz` (live pool usage + `saturated` flag). One worker
   is held back for this listener so reporting stays responsive under load
   (default: 8089)
+- `WEBDAV_PATH_CACHE_MAX` - Most paths the path→file cache holds, all tenants
+  together; the least recently used go first (default: 20000, range 16–1000000).
+  Every cached path is re-checked against the core before use, so a smaller
+  cache only costs extra lookups
+- `WEBDAV_CRED_VERIFY_CACHE_MAX` - Most verified `key:secret` sign-ins kept for
+  `WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS` (default: 4096, range 16–1000000). Expired
+  entries are swept first, then those nearest expiry. The cache stores a SHA-256
+  of the credential, never the secret. The per-tenant state cache is fixed at
+  1024 tenants
 - `FILEENGINE_GRPC_HOST` - Host address of the FileEngine gRPC service (default: localhost)
 - `FILEENGINE_GRPC_PORT` - Port of the FileEngine gRPC service (default: 50051)
 - `FILEENGINE_LDAP_ENDPOINT` - LDAP server endpoint (default: ldap://localhost:1389)
