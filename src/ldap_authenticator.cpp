@@ -772,7 +772,8 @@ std::vector<std::string> LDAPAuthenticator::extractRolesFromGroups(LDAP* ld,
         }
 
         // Try searching for groups using member/uniqueMember attribute instead of member
-        std::string alt_search_filter2 = "(|(member=" + user_dn + ")(uniqueMember=" + user_dn + ")(memberUid=" + extracted_username + "))";
+        const std::string edn2 = escapeLdapFilterValue(user_dn);
+        std::string alt_search_filter2 = "(|(member=" + edn2 + ")(uniqueMember=" + edn2 + ")(memberUid=" + escapeLdapFilterValue(extracted_username) + "))";
         std::string search_base2 = "ou=default,ou=tenants," + ldap_domain_;
 
         webdav::debugLog("LDAPAuthenticator::extractRolesFromGroups: Trying alternative filter: " + alt_search_filter2 + " in base: " + search_base2);
