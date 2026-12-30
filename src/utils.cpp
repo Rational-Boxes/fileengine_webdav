@@ -51,7 +51,11 @@ std::string trim(const std::string& str) {
 std::string urlDecode(const std::string& encoded) {
     std::string decoded;
     for (size_t i = 0; i < encoded.length(); ++i) {
-        if (encoded[i] == '%' && i + 2 < encoded.length()) {
+        // Only '%' + two hex digits is an escape; anything else is kept
+        // literally (strtol of a non-hex pair used to invent a byte).
+        if (encoded[i] == '%' && i + 2 < encoded.length() &&
+            std::isxdigit(static_cast<unsigned char>(encoded[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(encoded[i + 2]))) {
             std::string hex = encoded.substr(i + 1, 2);
             char ch = static_cast<char>(std::strtol(hex.c_str(), nullptr, 16));
             decoded += ch;
@@ -152,6 +156,8 @@ std::string extractTenantFromHostname(const std::string& hostname) {
     }
 
     std::string subdomain = host.substr(0, first_dot);
+    // DNS labels are case-insensitive: "ACME.example.com" is tenant "acme".
+    for (char& c : subdomain) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     // Always split the leading label on '-' and keep the first segment: the
     // label follows the "<tenant>-<interface>" convention (e.g. "acme-drive"),
@@ -169,6 +175,14 @@ std::string extractTenantFromHostname(const std::string& hostname) {
     // An all-numeric first label means the host is an IPv4 literal, not a
     // tenant subdomain.
     if (subdomain.find_first_not_of("0123456789") == std::string::npos) {
+        return "";
+    }
+
+    // Only a plain lower-case [a-z0-9_] label names a tenant — the rule the
+    // console uses for tenant ids. The tenant goes into an LDAP DN, the core
+    // and ldap_manager; any other byte (DN specials such as ',' '=' '+', '\\',
+    // NUL, space) fails closed to "no tenant" rather than being passed through.
+    if (subdomain.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) {
         return "";
     }
 

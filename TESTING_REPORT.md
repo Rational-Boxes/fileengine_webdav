@@ -118,7 +118,7 @@ seeded `std::mt19937` and add no new dependency. They use the same hostile corpu
 
 Also checked: 1,000 iterations under 14 seeds, all green.
 
-## 4. Product bugs found (pinned, not fixed)
+## 4. Product bugs found (pinned; all seven fixed on fix/hardening-findings, see section 6)
 
 Each is a `DISABLED_KnownBug_*` gtest in `tests/test_fuzz.cpp`, run by a
 `known_bug_<name>` ctest entry with `WILL_FAIL TRUE`. The entry flips to failing
@@ -181,3 +181,69 @@ when the bug is fixed.
   with a different split of the same bytes. This is not exploitable, because the
   attacker would need the same secret bytes. Length-prefixing would remove the
   question.
+
+## 6. Resolved (fix/hardening-findings)
+
+Branch `fix/hardening-findings` from `main` (9ffab59), 2026-12-30. The `known_bug_*`
+foreach in `CMakeLists.txt` is gone and every former pin is an ordinary `fuzz_tests`
+case asserting the correct behaviour.
+
+| bug | fix | test (now ordinary) |
+|---|---|---|
+| 4. CIDR prefix wraps (P0) | `include/client_ip.h`: strict `parseCidrPrefix` (1-3 decimal digits, <=32 v4 / <=128 v6) + `isValidCidr`, kept identical to http_bridge. `src/webdav_hardening.cpp` `splitCidrs` throws `std::invalid_argument` naming the key and entry, so a malformed `WEBDAV_IP_BIND_TRUSTED_CIDRS` / `FILEENGINE_TRUSTED_PROXIES` entry refuses startup. | `Fuzz.CidrPrefixIsParsedStrictly`, `WebdavHardeningConfig.MalformedCidrRefusesStartup` |
+| 1. Tenant-from-host admits DN/control chars (P0) | `src/utils.cpp` `extractTenantFromHostname`: the label is case-folded (DNS is case-insensitive) and only `[a-z0-9_]` names a tenant; anything else resolves to no tenant, i.e. `default`, like `www` or an IP literal. `src/ldap_authenticator.cpp`: new `escapeDnValue` (RFC 4514) applied in `tenantRoleBase`, the only DN built from request data. | `Fuzz.TenantFromHostIsOnlyAPlainLowerCaseLabel`, `LDAPAuthenticatorTest.TenantRoleBaseEscapesTheTenantAsOneRdnValue` |
+| 3. `xmlEscape` emits XML-forbidden C0 (P1) | `src/webdav_server.cpp`: C0 controls other than TAB/LF/CR become U+FFFD (the href stays percent-encoded, so it still names the node). | `Fuzz.XmlEscapeReplacesCharactersXmlForbids` |
+| 6. Malformed percent-escape is a 500 (P1) | `src/webdav_server.cpp` `handleRequest`: parses the request URI and any `Destination` once, before routing and authentication; `Poco::SyntaxException` -> 400. | `Fuzz.InvalidPercentEscapeIs400`; the HTTP fuzz no longer exempts these 500s |
+| 7. Bare `Basic` drops the connection (P1) | `authenticateUser`: a `Basic` header with no payload returns false -> the normal 401. | `Fuzz.BareBasicAuthorizationIs401`; `"Basic"` added to the HTTP fuzz corpus |
+| 5. Date formatters throw (P1) | `httpDate`/`isoDate` clamp the epoch to 0001-01-01 .. 9999-12-31T23:59:59Z (`clampDateEpoch`). | `Fuzz.DateFormattersClampOutsidePocoRange` |
+| gap: `HardeningConfig::fromEnv` stoi (P1) | `envInt`: whole-string integer parse; a non-numeric value (or `60s`) throws `std::invalid_argument` naming the key and value, which `Application::run` logs before exiting 70. `WEBDAV_CRED_VERIFY_CACHE_MAX` keeps its existing clamp-and-default. | `WebdavHardeningConfig.NonNumericIntegerNamesTheKey` |
+| 2. `urlDecode` invents bytes (P2) | `src/utils.cpp`: only `%` + two hex digits is decoded; anything else is kept literally. | `Fuzz.UrlDecodeKeepsInvalidEscapesLiterally` |
+
+Mutation harness: W20-W30 added (one per fix). Result: **27 killed, 3 survived**. The
+survivors are the pre-existing W05, W06 (equivalent, see section 2) and W19 (the known
+handler-test gap). All 11 new mutants are killed.
+
+Counts after: ctest `-LE stress` 4/4 (the 7 `known_bug_*` entries removed), webdav_tests
+97 (+3), fuzz_tests 19 (was 12 + 7 pins), service_token_tests 2, plus failover_tests.
+Fuzz also passes at `FUZZ_ITERATIONS=1000` with seeds 1, 42 and 777.
+
+### Integration runs (infra up 2026-12-30: Postgres :5434, LDAP :1389, Redis :6379, MinIO :9000)
+
+- `test_webdav.sh`, `tests/test_e2e_soft_delete.sh` and `load_stress` need the FileEngine
+  core (:50051), ldap_manager and a running bridge, which stay stopped. Not run. No
+  gtest suite here talks to Postgres, Redis, LDAP or S3 (the Redis session gate is
+  compiled out of test builds; `tests/test_ldap_auth.cpp` is still not built).
+- Startup refusal checked by hand from an empty directory:
+  `WEBDAV_IP_BIND_TRUSTED_CIDRS=10.0.0.0/0x8` logs `WEBDAV_IP_BIND_TRUSTED_CIDRS entry
+  "10.0.0.0/0x8" has an invalid prefix (expected 0..32)` and exits 70;
+  `WEBDAV_ROLE_CACHE_TTL_SECONDS=5m` logs `... must be an integer, got "5m"`. Neither
+  bound a port.
+
+### Deploy notes
+
+- **`WEBDAV_IP_BIND_TRUSTED_CIDRS`** and **`FILEENGINE_TRUSTED_PROXIES`**: a malformed
+  entry (not an IP, prefix over 32/128, non-decimal or empty prefix) now **refuses
+  startup**, naming the key and entry. This matches how this door already treated bad
+  numeric config (an uncaught exception at startup), only with a clear message. Check
+  both values in production before deploying.
+- **`WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS`, `WEBDAV_ROLE_CACHE_TTL_SECONDS`,
+  `WEBDAV_SESSION_IP6_PREFIX`, `FILEENGINE_REDIS_PORT`, `FILEENGINE_REDIS_DB`**: a value
+  with trailing text (e.g. `60s`, or a `.env` inline `# comment`) used to be read as its
+  leading number; it now refuses startup. Surrounding whitespace is still accepted.
+- **Host -> tenant**: a Host whose leading label (before the first `-`) has anything
+  other than `[a-z0-9_]` after case folding now resolves to the `default` tenant instead
+  of a tenant of that name. Upper-case Hosts now resolve to the lower-case tenant (they
+  used to pass through unchanged). A tenant id with other characters cannot be reached
+  over WebDAV any more; the console already forbids them.
+- Malformed percent-escapes in the path or `Destination` are now a 400 (were 500).
+
+### Decisions needed
+
+- None for this repo. See http_bridge's report: http_bridge does **not** apply the
+  `[a-z0-9_]` rule this fix matched (section 4 bug 1 above overstated it), so the doors
+  now disagree in the other direction until that is decided there.
+
+### Still open
+
+- Section 5 gaps other than `fromEnv` are unchanged: no hermetic authenticated-handler
+  test (W19), `tests/test_ldap_auth.cpp` unbuilt, the NUL-joined verify-cache key.

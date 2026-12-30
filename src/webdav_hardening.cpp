@@ -19,6 +19,7 @@
 #include <ctime>
 #include <vector>
 #include <sstream>
+#include <stdexcept>
 
 #include <Poco/DigestEngine.h>
 #include <Poco/JSON/Object.h>
@@ -40,13 +41,33 @@
 
 namespace webdav {
 
-static std::vector<std::string> splitCidrs(const std::string& csv) {
+// A malformed entry refuses startup (std::invalid_argument, reported by main)
+// rather than being skipped: these lists decide the LAN exemption and which
+// peers may set X-Forwarded-For, and a lenient read of a typo used to widen
+// them (a /4294967296 or /0x8 prefix matched every address).
+static std::vector<std::string> splitCidrs(const std::string& key) {
     std::vector<std::string> out;
-    for (auto& s : webdav::splitString(csv, ',')) {
+    for (auto& s : webdav::splitString(webdav::getEnvOrDefault(key, ""), ',')) {
         std::string t = webdav::trim(s);
-        if (!t.empty()) out.push_back(t);
+        if (t.empty()) continue;
+        std::string why;
+        if (!webdav::isValidCidr(t, &why))
+            throw std::invalid_argument(key + " entry \"" + t + "\" " + why);
+        out.push_back(t);
     }
     return out;
+}
+
+// An integer setting. std::stoi alone threw a bare "stoi" for a non-numeric
+// value (naming neither the key nor the value) and silently read "60s" as 60.
+static int envInt(const std::string& key, const std::string& def) {
+    const std::string v = webdav::trim(webdav::getEnvOrDefault(key, def));
+    size_t used = 0;
+    int n = 0;
+    try { n = std::stoi(v, &used); } catch (...) { used = std::string::npos; }
+    if (used != v.size())
+        throw std::invalid_argument(key + " must be an integer, got \"" + v + "\"");
+    return n;
 }
 
 // Compare a session member's IP to the request IP for session_ip mode. IPv4 is
@@ -72,7 +93,7 @@ HardeningConfig HardeningConfig::fromEnv() {
     c.ldap_manager_url = webdav::getEnvOrDefault("LDAP_MANAGER_URL", "");
     c.internal_secret = webdav::getEnvOrDefault("SERVICE_CRED_INTERNAL_SECRET",
                             webdav::getEnvOrDefault("MFA_INTERNAL_SECRET", ""));
-    c.verify_cache_ttl = std::stoi(webdav::getEnvOrDefault("WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS", "60"));
+    c.verify_cache_ttl = envInt("WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS", "60");
     {
         int m = 4096;
         try { m = std::stoi(webdav::getEnvOrDefault("WEBDAV_CRED_VERIFY_CACHE_MAX", "4096")); }
@@ -81,7 +102,7 @@ HardeningConfig HardeningConfig::fromEnv() {
         if (m > 1000000) m = 1000000;
         c.verify_cache_max = m;
     }
-    c.role_cache_ttl = std::stoi(webdav::getEnvOrDefault("WEBDAV_ROLE_CACHE_TTL_SECONDS", "300"));
+    c.role_cache_ttl = envInt("WEBDAV_ROLE_CACHE_TTL_SECONDS", "300");
 
     std::string en = webdav::getEnvOrDefault("WEBDAV_IP_BINDING_ENABLED", "");
     c.gate_enabled = (en == "1" || en == "true" || en == "yes" || en == "on");
@@ -90,17 +111,17 @@ HardeningConfig HardeningConfig::fromEnv() {
     // session_ip (default) vs session (any-IP). The legacy ip_ttl mode is dropped.
     std::string mode = webdav::getEnvOrDefault("WEBDAV_EXTERNAL_GATE", "session");
     c.session_ip = (mode == "session_ip");
-    c.session_ip6_prefix = std::stoi(webdav::getEnvOrDefault("WEBDAV_SESSION_IP6_PREFIX", "128"));
+    c.session_ip6_prefix = envInt("WEBDAV_SESSION_IP6_PREFIX", "128");
     if (c.session_ip6_prefix < 0) c.session_ip6_prefix = 0;
     if (c.session_ip6_prefix > 128) c.session_ip6_prefix = 128;
-    c.trusted_cidrs = splitCidrs(webdav::getEnvOrDefault("WEBDAV_IP_BIND_TRUSTED_CIDRS", ""));
-    c.trusted_proxies = splitCidrs(webdav::getEnvOrDefault("FILEENGINE_TRUSTED_PROXIES", ""));
+    c.trusted_cidrs = splitCidrs("WEBDAV_IP_BIND_TRUSTED_CIDRS");
+    c.trusted_proxies = splitCidrs("FILEENGINE_TRUSTED_PROXIES");
 
     c.redis_host = webdav::getEnvOrDefault("FILEENGINE_REDIS_HOST", "localhost");
-    c.redis_port = std::stoi(webdav::getEnvOrDefault("FILEENGINE_REDIS_PORT", "6379"));
+    c.redis_port = envInt("FILEENGINE_REDIS_PORT", "6379");
     c.redis_password = webdav::getEnvOrDefault("FILEENGINE_REDIS_PASSWORD",
                            webdav::getEnvOrDefault("REDDIS_PASSWORD", ""));
-    c.redis_db = std::stoi(webdav::getEnvOrDefault("FILEENGINE_REDIS_DB", "0"));
+    c.redis_db = envInt("FILEENGINE_REDIS_DB", "0");
     return c;
 }
 

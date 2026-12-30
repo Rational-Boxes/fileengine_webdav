@@ -23,6 +23,7 @@
 
 #include <cstdlib>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -169,6 +170,53 @@ TEST(WebdavCredentialCache, ConfigCapIsClamped) {
     EXPECT_EQ(HardeningConfig::fromEnv().verify_cache_max, 4096);
     unsetenv("WEBDAV_CRED_VERIFY_CACHE_MAX");
     EXPECT_EQ(HardeningConfig::fromEnv().verify_cache_max, 4096);
+}
+
+// A non-numeric integer setting used to throw a bare "stoi" naming neither the
+// key nor the value (and "60s" silently read as 60). It now names both.
+TEST(WebdavHardeningConfig, NonNumericIntegerNamesTheKey) {
+    for (const char* key : {"WEBDAV_CRED_VERIFY_CACHE_TTL_SECONDS", "WEBDAV_ROLE_CACHE_TTL_SECONDS",
+                            "WEBDAV_SESSION_IP6_PREFIX", "FILEENGINE_REDIS_PORT", "FILEENGINE_REDIS_DB"}) {
+        for (const char* bad : {"sixty", "60s", "99999999999999"}) {
+            setenv(key, bad, 1);
+            try {
+                (void)HardeningConfig::fromEnv();
+                ADD_FAILURE() << key << "=" << bad << " was accepted";
+            } catch (const std::invalid_argument& e) {
+                const std::string what = e.what();
+                EXPECT_NE(what.find(key), std::string::npos) << what;
+                EXPECT_NE(what.find(bad), std::string::npos) << what;
+            }
+        }
+        unsetenv(key);
+    }
+    setenv("WEBDAV_ROLE_CACHE_TTL_SECONDS", " 120 ", 1);
+    EXPECT_EQ(HardeningConfig::fromEnv().role_cache_ttl, 120);
+    unsetenv("WEBDAV_ROLE_CACHE_TTL_SECONDS");
+    EXPECT_EQ(HardeningConfig::fromEnv().role_cache_ttl, 300);
+}
+
+// A malformed CIDR in either list refuses startup, naming the key and entry:
+// a lenient read used to widen the LAN exemption to every address.
+TEST(WebdavHardeningConfig, MalformedCidrRefusesStartup) {
+    for (const char* key : {"WEBDAV_IP_BIND_TRUSTED_CIDRS", "FILEENGINE_TRUSTED_PROXIES"}) {
+        for (const char* bad : {"10.0.0.0/4294967296", "10.0.0.0/0x8", "10.0.0.0/33", "fd00::/129", "lan"}) {
+            setenv(key, (std::string("127.0.0.1, ") + bad).c_str(), 1);
+            try {
+                (void)HardeningConfig::fromEnv();
+                ADD_FAILURE() << key << "=" << bad << " was accepted";
+            } catch (const std::invalid_argument& e) {
+                const std::string what = e.what();
+                EXPECT_NE(what.find(key), std::string::npos) << what;
+                EXPECT_NE(what.find(bad), std::string::npos) << what;
+            }
+        }
+        setenv(key, "127.0.0.1, 10.0.0.0/8 ,fd00::/8", 1);
+        EXPECT_EQ(key == std::string("FILEENGINE_TRUSTED_PROXIES") ? HardeningConfig::fromEnv().trusted_proxies.size()
+                                                                   : HardeningConfig::fromEnv().trusted_cidrs.size(),
+                  3u);
+        unsetenv(key);
+    }
 }
 
 TEST(WebdavTenantMembership, NoRolesInTheTenantIsNoAccess) {
