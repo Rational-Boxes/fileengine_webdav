@@ -179,3 +179,46 @@ TEST(WebdavTenantMembership, NoRolesInTheTenantIsNoAccess) {
     EXPECT_FALSE(webdav::rolesAdmitTenant({}));
     EXPECT_TRUE(webdav::rolesAdmitTenant({"users"}));
 }
+
+// ── the origin gate (§14), hermetic branches ────────────────────────────────
+// Added by the mutation run (W07, W08 survived): nothing exercised gate() at all.
+// Redis is pointed at an unreachable port, so the session branch always sees
+// "redis unavailable" — the case whose default (fail CLOSED) matters most.
+namespace {
+HardeningConfig gateCfg(std::vector<std::string> lan, bool failOpen) {
+    HardeningConfig c;
+    c.gate_enabled = true;
+    c.trusted_cidrs = std::move(lan);
+    c.fail_open = failOpen;
+    c.redis_host = "127.0.0.1";
+    c.redis_port = 1;   // nothing listens: the session lookup cannot succeed
+    return c;
+}
+}  // namespace
+
+TEST(WebdavSessionGate, RedisUnavailableFailsClosedByDefault) {
+    WebdavHardening h(gateCfg({}, false), nullptr);
+    std::string via;
+    EXPECT_EQ(h.gate("acme", "alice", "203.0.113.9", via), webdav::GateDecision::Deny);
+    EXPECT_EQ(via, "redis_unavailable");
+}
+
+TEST(WebdavSessionGate, FailOpenIsAnExplicitOptIn) {
+    WebdavHardening h(gateCfg({}, true), nullptr);
+    std::string via;
+    EXPECT_EQ(h.gate("acme", "alice", "203.0.113.9", via), webdav::GateDecision::Allow);
+    EXPECT_EQ(via, "redis_unavailable");
+}
+
+TEST(WebdavSessionGate, OnlyAnAddressInsideTheLanCidrsIsExempt) {
+    WebdavHardening h(gateCfg({"10.0.0.0/8", "192.168.1.0/24"}, false), nullptr);
+    std::string via;
+    EXPECT_EQ(h.gate("acme", "alice", "10.1.2.3", via), webdav::GateDecision::Allow);
+    EXPECT_EQ(via, "trusted_cidr");
+    EXPECT_EQ(h.gate("acme", "alice", "192.168.1.77", via), webdav::GateDecision::Allow);
+    // Outside every configured CIDR: no exemption, and Redis is down -> Deny.
+    for (const std::string ip : {"203.0.113.9", "192.168.2.1", "11.0.0.1", "", "garbage"}) {
+        EXPECT_EQ(h.gate("acme", "alice", ip, via), webdav::GateDecision::Deny) << ip;
+        EXPECT_NE(via, "trusted_cidr") << ip;
+    }
+}
