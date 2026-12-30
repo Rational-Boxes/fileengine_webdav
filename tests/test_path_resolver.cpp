@@ -116,6 +116,56 @@ TEST_F(PathResolverTest, ListDirectoryFailureReturnsNullopt) {
     EXPECT_FALSE(resolver_->resolvePath("/anything", auth()).has_value());
 }
 
+// Added by the mutation run (W15 survived): every listing above had siblings of
+// different lengths, so matching a segment by LENGTH instead of name passed.
+TEST_F(PathResolverTest, ASegmentMatchesOnlyTheSiblingWithExactlyThatName) {
+    EXPECT_CALL(*grpc_, listDirectory(_)).WillRepeatedly(Invoke(
+        [](const fileengine_rpc::ListDirectoryRequest& req) {
+            if (req.uid().empty()) return listing({{"Dacs", "uid-dacs"}, {"Docs", "uid-docs"}, {"docs", "uid-lower"}});
+            return listing({});
+        }));
+    EXPECT_EQ(resolver_->resolvePath("/Docs", auth()).value_or("<none>"), "uid-docs");
+    EXPECT_EQ(resolver_->resolvePath("/docs", auth("other")).value_or("<none>"), "uid-lower");
+    EXPECT_FALSE(resolver_->resolvePath("/Dics", auth("third")).has_value());
+    EXPECT_FALSE(resolver_->resolvePath("/..", auth("fourth")).has_value()) << "'..' is a name, never traversal";
+}
+
+// Added by the mutation run (W14 survived): the verify-on-hit name check was
+// never exercised. A node renamed by another client (or deleted and its uid
+// reused) must not keep answering for the old path.
+TEST_F(PathResolverTest, ACachedEntryWhoseNodeWasRenamedIsReResolved) {
+    int lists = 0;
+    std::string rootChildName = "Report.txt";
+    EXPECT_CALL(*grpc_, listDirectory(_)).WillRepeatedly(Invoke(
+        [&](const fileengine_rpc::ListDirectoryRequest& req) {
+            ++lists;
+            if (req.uid().empty()) {
+                if (rootChildName == "Report.txt") return listing({{"Report.txt", "uid-old"}});
+                return listing({{"Renamed.txt", "uid-old"}, {"Report.txt", "uid-new"}});
+            }
+            return listing({});
+        }));
+    EXPECT_CALL(*grpc_, stat(_)).WillRepeatedly(Invoke(
+        [&](const fileengine_rpc::StatRequest& req) {
+            fileengine_rpc::StatResponse r;
+            r.set_success(true);
+            r.mutable_info()->set_uid(req.uid());
+            r.mutable_info()->set_name(req.uid() == "uid-old" ? (rootChildName == "Report.txt" ? "Report.txt" : "Renamed.txt")
+                                                              : "Report.txt");
+            return r;
+        }));
+    ASSERT_EQ(resolver_->resolvePath("/Report.txt", auth()).value_or("<none>"), "uid-old");
+    const int afterFirst = lists;
+    // Unchanged: a verified cache hit, no new listing.
+    EXPECT_EQ(resolver_->resolvePath("/Report.txt", auth()).value_or("<none>"), "uid-old");
+    EXPECT_EQ(lists, afterFirst);
+    // Someone renames it and creates a new Report.txt in its place.
+    rootChildName = "Renamed.txt";
+    EXPECT_EQ(resolver_->resolvePath("/Report.txt", auth()).value_or("<none>"), "uid-new")
+        << "the stale cache entry answered for a node that is no longer at this path";
+    EXPECT_GT(lists, afterFirst);
+}
+
 TEST_F(PathResolverTest, RemovingASubtreeDropsEverythingCachedBelowItAndNothingBeside) {
     resolver_->createPathMapping("/a", "uid-a", "default");
     resolver_->createPathMapping("/a/b", "uid-b", "default");

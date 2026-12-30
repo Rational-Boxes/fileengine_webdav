@@ -124,13 +124,20 @@ req() {
   fi
 }
 
-propfind() {  # PATH  -> prints displaynames
-  curl -s -X PROPFIND -H "Depth: 1" "${AUTH[@]}" "${HOSTH[@]}" "${WEBDAV_URL}$1" \
-    | grep -oE '<D:displayname>[^<]*</D:displayname>' | sed -E 's,</?D:displayname>,,g'
+propfind() {  # PATH  -> prints displaynames; PROPFIND_CODE = the status
+  local out; out="$(mktemp)"
+  PROPFIND_CODE=$(curl -s -o "$out" -w '%{http_code}' -X PROPFIND -H "Depth: 1" "${AUTH[@]}" "${HOSTH[@]}" "${WEBDAV_URL}$1")
+  grep -oE '<D:displayname>[^<]*</D:displayname>' "$out" | sed -E 's,</?D:displayname>,,g'
+  rm -f "$out"
 }
 
 assert_listing() {  # PATH  NAME  present|absent
-  local names; names="$(propfind "$1")"
+  local names tmp; tmp="$(mktemp)"; propfind "$1" >"$tmp"; names="$(cat "$tmp")"; rm -f "$tmp"
+  # An "absent" check over a FAILED PROPFIND (401/404/000: no names at all)
+  # used to pass. The listing itself must have been served.
+  if [ "$PROPFIND_CODE" != 207 ]; then
+    echo "  FAIL  PROPFIND $1 -> $PROPFIND_CODE (cannot judge '$2' $3)"; fail=$((fail+1)); return
+  fi
   if echo "$names" | grep -qxF "$2"; then
     [ "$3" = present ] && { echo "  PASS  '$2' present in $1"; pass=$((pass+1)); } \
                        || { echo "  FAIL  '$2' should be absent in $1"; fail=$((fail+1)); }
@@ -211,7 +218,10 @@ assert_listing "${BASE}" "alt.pdf" absent
 assert_listing "${BASE}/doc.txt" "alt.pdf" absent
 # ...and the file must still present as a file, never a collection.
 fxml=$(curl -s -X PROPFIND -H "Depth: 1" "${AUTH[@]}" "${HOSTH[@]}" "${WEBDAV_URL}${BASE}/doc.txt")
-if echo "$fxml" | grep -q '<D:collection/>'; then
+# An empty or error body has no <D:collection/> either; require a real answer.
+if ! echo "$fxml" | grep -q '<D:multistatus'; then
+  echo "  FAIL  PROPFIND ${BASE}/doc.txt returned no multistatus: ${fxml:0:120}"; fail=$((fail+1))
+elif echo "$fxml" | grep -q '<D:collection/>'; then
   echo "  FAIL  file with renditions advertised as a collection"; fail=$((fail+1))
 else
   echo "  PASS  file with renditions is not a collection"; pass=$((pass+1))

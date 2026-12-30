@@ -195,6 +195,41 @@ target_link_libraries(webdav_tests
 )
 add_test(NAME webdav_tests COMMAND webdav_tests)
 
+# --- seeded property fuzzing (tests/test_fuzz.cpp; FUZZ_ITERATIONS, FUZZ_SEED) ---
+# test_fuzz.cpp #includes src/webdav_server.cpp to reach its anonymous-namespace
+# response helpers, so that one file is not listed again here.
+add_executable(fuzz_tests
+    tests/test_main.cpp
+    tests/test_fuzz.cpp
+    src/grpc_client_wrapper.cpp
+    src/path_resolver.cpp
+    src/ldap_authenticator.cpp
+    src/webdav_hardening.cpp
+    src/utils.cpp
+)
+target_link_libraries(fuzz_tests
+    webdav_proto gRPC::grpc++ gRPC::grpc protobuf::libprotobuf
+    Poco::Net Poco::Util Poco::JSON Poco::Crypto Poco::Foundation
+    ${LDAP_LIBRARIES} ${PostgreSQL_LIBRARIES} pqxx Threads::Threads GTest::gtest GTest::gmock
+)
+add_test(NAME fuzz_tests COMMAND fuzz_tests)
+# Known product defects, pinned: each runs one DISABLED_KnownBug_ test and is
+# expected to FAIL (WILL_FAIL). When a defect is fixed its entry starts
+# "failing" — flip the test to enabled and delete the entry.
+foreach(kb
+        TenantFromHostAdmitsDnAndControlCharacters
+        UrlDecodeInventsBytesForInvalidEscapes
+        XmlEscapeEmitsCharactersXmlForbids
+        CidrPrefixWrapsModulo2To32
+        DateFormattersThrowOutsidePocoRange
+        InvalidPercentEscapeIs500
+        BareBasicAuthorizationDropsTheConnection)
+    add_test(NAME known_bug_${kb}
+             COMMAND fuzz_tests --gtest_also_run_disabled_tests
+                     --gtest_filter=Fuzz.DISABLED_KnownBug_${kb})
+    set_tests_properties(known_bug_${kb} PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
+endforeach()
+
 # --- header-only failover circuit-breaker ---
 add_executable(failover_tests tests/test_failover.cpp)
 target_include_directories(failover_tests PRIVATE include)
