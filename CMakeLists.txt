@@ -213,22 +213,10 @@ target_link_libraries(fuzz_tests
     ${LDAP_LIBRARIES} ${PostgreSQL_LIBRARIES} pqxx Threads::Threads GTest::gtest GTest::gmock
 )
 add_test(NAME fuzz_tests COMMAND fuzz_tests)
-# Known product defects, pinned: each runs one DISABLED_KnownBug_ test and is
-# expected to FAIL (WILL_FAIL). When a defect is fixed its entry starts
-# "failing" — flip the test to enabled and delete the entry.
-foreach(kb
-        TenantFromHostAdmitsDnAndControlCharacters
-        UrlDecodeInventsBytesForInvalidEscapes
-        XmlEscapeEmitsCharactersXmlForbids
-        CidrPrefixWrapsModulo2To32
-        DateFormattersThrowOutsidePocoRange
-        InvalidPercentEscapeIs500
-        BareBasicAuthorizationDropsTheConnection)
-    add_test(NAME known_bug_${kb}
-             COMMAND fuzz_tests --gtest_also_run_disabled_tests
-                     --gtest_filter=Fuzz.DISABLED_KnownBug_${kb})
-    set_tests_properties(known_bug_${kb} PROPERTIES WILL_FAIL TRUE LABELS "known_bug")
-endforeach()
+# Known product defects are pinned as a DISABLED_KnownBug_ test run by a
+# `known_bug_<name>` entry with WILL_FAIL TRUE. None is open: the seven found by
+# the hardening pass were fixed on fix/hardening-findings and are ordinary
+# fuzz_tests cases now.
 
 # --- header-only failover circuit-breaker ---
 add_executable(failover_tests tests/test_failover.cpp)

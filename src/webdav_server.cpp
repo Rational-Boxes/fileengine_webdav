@@ -60,12 +60,22 @@ namespace {
 // WebDAV date helpers. getlastmodified must be an RFC 1123 HTTP-date and
 // creationdate an ISO 8601 timestamp (RFC 4918 §15); emitting raw epochs (or a
 // malformed "<epoch>Z") makes strict clients such as cadaver mis-parse or crash.
+//
+// Poco's formatter throws outside ~4713 BC .. 9999 AD, and nothing on the
+// PROPFIND or GET path catches it, so one node with a corrupt timestamp broke
+// the listing of its whole folder. The epoch is clamped to 0001-01-01 ..
+// 9999-12-31T23:59:59Z first: a header formatter must never throw.
+std::int64_t clampDateEpoch(std::int64_t epoch_seconds) {
+    constexpr std::int64_t kMin = -62135596800LL;   // 0001-01-01T00:00:00Z
+    constexpr std::int64_t kMax = 253402300799LL;   // 9999-12-31T23:59:59Z
+    return std::min(std::max(epoch_seconds, kMin), kMax);
+}
 std::string httpDate(std::int64_t epoch_seconds) {
-    Poco::Timestamp ts = Poco::Timestamp::fromEpochTime(static_cast<std::time_t>(epoch_seconds));
+    Poco::Timestamp ts = Poco::Timestamp::fromEpochTime(static_cast<std::time_t>(clampDateEpoch(epoch_seconds)));
     return Poco::DateTimeFormatter::format(ts, Poco::DateTimeFormat::HTTP_FORMAT);
 }
 std::string isoDate(std::int64_t epoch_seconds) {
-    Poco::Timestamp ts = Poco::Timestamp::fromEpochTime(static_cast<std::time_t>(epoch_seconds));
+    Poco::Timestamp ts = Poco::Timestamp::fromEpochTime(static_cast<std::time_t>(clampDateEpoch(epoch_seconds)));
     return Poco::DateTimeFormatter::format(ts, Poco::DateTimeFormat::ISO8601_FORMAT);
 }
 
@@ -105,7 +115,15 @@ std::string xmlEscape(const std::string& in) {
             case '>':  out += "&gt;";   break;
             case '"':  out += "&quot;"; break;
             case '\'': out += "&apos;"; break;
-            default:   out += c;
+            default:
+                // XML 1.0 forbids C0 controls other than TAB/LF/CR even as
+                // character references, so one stored name holding \x01 made
+                // the whole multistatus ill-formed. Replace with U+FFFD. (The
+                // href is percent-encoded separately, so it still names the node.)
+                if (static_cast<unsigned char>(c) < 0x20 && c != '\t' && c != '\n' && c != '\r')
+                    out += "\xEF\xBF\xBD";
+                else
+                    out += c;
         }
     }
     return out;
@@ -154,6 +172,25 @@ void WebDAVRequestHandler::handleRequest(Poco::Net::HTTPServerRequest& request, 
     }
 
     webdav::debugLog("WebDAVRequestHandler: Resolved tenant: " + tenant + " from host: " + host);
+
+    // Every handler builds Poco::URI(request URI) — and COPY/MOVE also
+    // Poco::URI(Destination) — before authenticating, and Poco throws
+    // SyntaxException on a malformed percent-escape ("/a%zz", "/%"). Uncaught,
+    // that was a 500 (a logged server fault) for an anonymous client's error.
+    // Parse both once here and answer 400 before any handler runs.
+    try {
+        Poco::URI check(uri);
+        const std::string dest = request.get("Destination", "");
+        if (!dest.empty()) Poco::URI checkDest(dest);
+    } catch (const Poco::SyntaxException&) {
+        webdav::debugLog("WebDAVRequestHandler: malformed request URI or Destination -> 400");
+        response.setStatus(Poco::Net::HTTPResponse::HTTP_BAD_REQUEST);
+        response.setReason("Bad Request");
+        response.setContentType("text/plain");
+        response.setContentLength(0);
+        response.send();
+        return;
+    }
 
     // Route to appropriate handler based on method
     if (method == "GET" || method == "HEAD") {
@@ -1634,7 +1671,15 @@ bool WebDAVRequestHandler::authenticateUser(Poco::Net::HTTPServerRequest& reques
     // Handle Basic Authentication
     if (auth_header.substr(0, 5) == "Basic") {
         webdav::debugLog("authenticateUser: Processing Basic authentication for user");
+        // "Basic" with no payload (Poco trims "Basic " to five characters):
+        // substr(6) threw std::out_of_range and the socket closed with no
+        // response. It is simply absent credentials -> the caller's 401.
+        if (auth_header.size() <= 6) {
+            webdav::debugLog("authenticateUser: Basic scheme with no credentials");
+            return false;
+        }
         std::string encoded_credentials = trim(auth_header.substr(6));
+        if (encoded_credentials.empty()) return false;
         // NOTE: never log the Authorization value or decoded credentials — they
         // are LDAP passwords reusable beyond WebDAV. (Security review C4.)
 

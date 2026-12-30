@@ -68,6 +68,12 @@ public:
     static std::string tenantRoleBase(const std::string& tenant,
                                       const std::string& tenant_base);
 
+    // RFC 4514 escaping of an attribute VALUE for an RDN (`ou=<value>`): the
+    // DN specials `,+"\<>;=`, a leading '#' or space, a trailing space, NUL and
+    // other control bytes. tenantRoleBase runs the tenant through this, so no
+    // tenant string can add, end or re-scope an RDN.
+    static std::string escapeDnValue(const std::string& value);
+
 private:
     std::string ldap_endpoint_;
     std::string ldap_domain_;

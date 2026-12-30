@@ -83,23 +83,21 @@ TEST(Fuzz, TenantFromHostIsAPieceOfTheFirstLabelOrNothing) {
         if (t.empty()) continue;
         const std::string noPort = host.substr(0, host.find(':'));
         ASSERT_NE(noPort.find('.'), std::string::npos) << "a bare host produced a tenant";
-        const std::string label = noPort.substr(0, noPort.find('.'));
-        EXPECT_EQ(label.rfind(t, 0), 0u) << "tenant is not a prefix of the first label";
+        std::string label = noPort.substr(0, noPort.find('.'));
+        for (char& c : label) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));   // DNS is case-insensitive
+        EXPECT_EQ(label.rfind(t, 0), 0u) << "tenant is not a prefix of the (case-folded) first label";
+        EXPECT_EQ(t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_"), std::string::npos);
         EXPECT_EQ(t.find_first_of(".:-"), std::string::npos);
         EXPECT_NE(t, "www");
         EXPECT_NE(t.find_first_not_of("0123456789"), std::string::npos) << "an IPv4 literal became a tenant";
     }
 }
 
-// The tenant this function returns is spliced, unescaped, into an LDAP DN
-// ("ou=" + tenant + "," + tenant_base, ldap_authenticator.cpp) and sent to the
-// core and ldap_manager. http_bridge's extractor only returns a plain
-// [a-z0-9_] label; this one returns ANY first label, so a Host header of
-// "x,ou=other.example.com" yields the tenant "x,ou=other" and a NUL or space
-// byte passes straight through. Mitigated today because the credential is
-// verified against that same tenant string by ldap_manager first, but the two
-// doors disagree about which hosts name a tenant at all. Should fail closed.
-TEST(Fuzz, DISABLED_KnownBug_TenantFromHostAdmitsDnAndControlCharacters) {
+// The tenant this function returns goes into an LDAP DN ("ou=<tenant>,<base>",
+// now RDN-escaped as well) and is sent to the core and ldap_manager. It used to
+// return ANY first label, so "x,ou=other.example.com" gave the tenant
+// "x,ou=other". Only a plain [a-z0-9_] label (case-folded) names a tenant now.
+TEST(Fuzz, TenantFromHostIsOnlyAPlainLowerCaseLabel) {
     for (const std::string& host : std::vector<std::string>{"x,ou=other.example.com", "a=b.example.com", "a+b.example.com",
                                     std::string("a\0b.example.com", 15), "a b.example.com", "a\\5c.example.com",
                                     "ACME.example.com"}) {
@@ -107,6 +105,10 @@ TEST(Fuzz, DISABLED_KnownBug_TenantFromHostAdmitsDnAndControlCharacters) {
         EXPECT_TRUE(t.empty() || t.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos)
             << fuzz::show(host) << " -> tenant " << fuzz::show(t);
     }
+    EXPECT_EQ(webdav::extractTenantFromHostname("x,ou=other.example.com"), "");
+    EXPECT_EQ(webdav::extractTenantFromHostname("ACME-drive.example.com"), "acme");
+    EXPECT_EQ(webdav::extractTenantFromHostname("WWW.example.com"), "");
+    EXPECT_EQ(webdav::extractTenantFromHostname("acme_2-drive.example.com:8088"), "acme_2");
 }
 
 // ── URL / href encoding ─────────────────────────────────────────────────────
@@ -153,16 +155,17 @@ TEST(Fuzz, UrlDecodeNeverGrowsOrThrows) {
     }
 }
 
-// Same defect as http_bridge's urlDecode: a '%' followed by two NON-hex
-// characters is decoded via strtol as 0 (or a partial value) instead of being
-// kept or refused, so "a%zzb" becomes "a\0b". No request path reaches it today
-// (Poco::URI decodes paths and throws on these), but it is a public helper.
-TEST(Fuzz, DISABLED_KnownBug_UrlDecodeInventsBytesForInvalidEscapes) {
+// A '%' followed by two NON-hex characters used to be decoded via strtol as 0
+// (or a partial value), so "a%zzb" became "a\0b". It is now kept literally.
+TEST(Fuzz, UrlDecodeKeepsInvalidEscapesLiterally) {
     for (const std::string& in : std::vector<std::string>{"a%zzb", "%G1", "%1z", "%-1", "% 1"}) {
         const std::string out = webdav::urlDecode(in);
         EXPECT_EQ(out.find('\0'), std::string::npos) << fuzz::show(in) << " decoded to a NUL";
         EXPECT_EQ(out.find('\x01'), std::string::npos) << fuzz::show(in);
+        EXPECT_EQ(out, in) << "an invalid escape is kept as sent";
     }
+    EXPECT_EQ(webdav::urlDecode("a%41b%2f"), "aAb/");
+    EXPECT_EQ(webdav::urlDecode("100%"), "100%");
 }
 
 // ── XML escaping of reflected names ─────────────────────────────────────────
@@ -182,7 +185,6 @@ TEST(Fuzz, XmlEscapeLeavesNoMarkupCharacters) {
                         tail.rfind("&quot;", 0) == 0 || tail.rfind("&apos;", 0) == 0)
                 << "stray '&' at " << k;
         }
-        // Unescaping gives the input back.
         std::string back;
         for (size_t k = 0; k < esc.size();) {
             if (esc.compare(k, 5, "&amp;") == 0) { back += '&'; k += 5; }
@@ -192,16 +194,22 @@ TEST(Fuzz, XmlEscapeLeavesNoMarkupCharacters) {
             else if (esc.compare(k, 6, "&apos;") == 0) { back += '\''; k += 6; }
             else back += esc[k++];
         }
-        EXPECT_EQ(back, name);
+        // Unescaping gives the input back, with each XML-forbidden C0 control
+        // replaced by U+FFFD (XmlEscapeReplacesCharactersXmlForbids).
+        std::string expect;
+        for (char c : name) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (u < 0x20 && c != '\t' && c != '\n' && c != '\r') expect += "\xEF\xBF\xBD";
+            else expect += c;
+        }
+        EXPECT_EQ(back, expect);
     }
 }
 
 // XML 1.0 forbids the C0 controls other than TAB/LF/CR in a document at all,
-// escaped or not. xmlEscape passes them through, so a stored file name holding
-// e.g. \x01 or \x1b (both legal in core names) makes the whole PROPFIND
-// multistatus ill-formed and strict clients reject the listing of the folder
-// that contains it. They should be dropped or replaced.
-TEST(Fuzz, DISABLED_KnownBug_XmlEscapeEmitsCharactersXmlForbids) {
+// escaped or not. A stored name holding \x01 or \x1b used to make the whole
+// PROPFIND multistatus ill-formed; xmlEscape now replaces them with U+FFFD.
+TEST(Fuzz, XmlEscapeReplacesCharactersXmlForbids) {
     for (const std::string& name : std::vector<std::string>{std::string("a\x01" "b"), std::string("esc\x1b[0m"), std::string("nul\0x", 5)}) {
         const std::string esc = xmlEscape(name);
         for (char c : esc) {
@@ -210,6 +218,8 @@ TEST(Fuzz, DISABLED_KnownBug_XmlEscapeEmitsCharactersXmlForbids) {
                 << fuzz::show(name) << " left control byte 0x" << std::hex << int(u);
         }
     }
+    EXPECT_EQ(xmlEscape(std::string("a\x01" "b")), "a\xEF\xBF\xBD" "b");
+    EXPECT_EQ(xmlEscape("tab\there\nnl\r"), "tab\there\nnl\r");
 }
 
 TEST(Fuzz, ValidatorsAndDatesAreWellFormedForAnyTimestamp) {
@@ -226,7 +236,7 @@ TEST(Fuzz, ValidatorsAndDatesAreWellFormedForAnyTimestamp) {
         EXPECT_EQ(etag.substr(1, etag.size() - 2).find('"'), std::string::npos);
         EXPECT_EQ(makeEtag(mtime, size), etag) << "not stable";
         // Dates: no throw and no markup over the range Poco can represent
-        // (taken as 0001 .. 9999 AD). Outside it they throw: pinned below.
+        // (taken as 0001 .. 9999 AD). Outside it they clamp (DateFormattersClampOutsidePocoRange).
         const long lo = -62135596800L /* 0001-01-01 */, hi = 253402300799L;
         const long e = lo + static_cast<long>(static_cast<unsigned long>(mtime) % static_cast<unsigned long>(hi - lo + 1));
         std::string d1, d2;
@@ -238,19 +248,20 @@ TEST(Fuzz, ValidatorsAndDatesAreWellFormedForAnyTimestamp) {
     }
 }
 
-// httpDate / isoDate throw Poco::InvalidArgumentException for an epoch past
-// 9999-12-31 or before 4713 BC, and nothing in the PROPFIND or GET/HEAD path
-// catches it — so one node whose core timestamp is out of range takes down the
-// whole listing of its parent folder (see the HTTP surface notes in
-// TESTING_REPORT.md for what Poco does with the escaped exception). A
-// millisecond value passed as seconds does not throw but renders a date in
-// year 554. A formatter for a header should clamp, not throw.
-TEST(Fuzz, DISABLED_KnownBug_DateFormattersThrowOutsidePocoRange) {
+// httpDate / isoDate used to throw Poco::InvalidArgumentException for an epoch
+// past 9999-12-31 or before 4713 BC, uncaught on the PROPFIND and GET/HEAD
+// paths, so one node with an out-of-range timestamp broke its folder's listing.
+// They now clamp to 0001-01-01 .. 9999-12-31T23:59:59Z.
+TEST(Fuzz, DateFormattersClampOutsidePocoRange) {
     for (const long e : {253402300800L, 9999999999999L * 100, -210866803201L,
-                         std::numeric_limits<long>::min() / 1000000}) {
+                         std::numeric_limits<long>::min() / 1000000, std::numeric_limits<long>::min(),
+                         std::numeric_limits<long>::max()}) {
         EXPECT_NO_THROW(httpDate(e)) << e;
         EXPECT_NO_THROW(isoDate(e)) << e;
     }
+    EXPECT_EQ(httpDate(std::numeric_limits<long>::max()), httpDate(253402300799L));
+    EXPECT_EQ(isoDate(std::numeric_limits<long>::max()), "9999-12-31T23:59:59Z");
+    EXPECT_EQ(isoDate(std::numeric_limits<long>::min()), isoDate(-62135596800L));
 }
 
 // ── path resolution ─────────────────────────────────────────────────────────
@@ -399,7 +410,7 @@ TEST(Fuzz, CidrMatchingFailsClosedOnGarbage) {
     for (int i = 0; i < n; ++i) {
         const std::string ip = g.coin(50) ? "10.1.2.3" : g.hostile("10.1.2.3");
         const std::string cidr = g.coin(30)
-            ? "10.0.0.0/" + g.pick(std::vector<std::string>{"-1", "33", "99999999999999999999", "", " 8", "8x", "NaN", "129", "4294967295"})
+            ? "10.0.0.0/" + g.pick(std::vector<std::string>{"-1", "33", "99999999999999999999", "", " 8", "8x", "0x8", "NaN", "129", "4294967295", "4294967304"})
             : g.hostile("10.0.0.0/8");
         FUZZ_TRACE(i, ip + " in " + cidr);
         const bool in = webdav::ipInAnyCidr(ip, {cidr});
@@ -413,24 +424,34 @@ TEST(Fuzz, CidrMatchingFailsClosedOnGarbage) {
             << "matched an unparseable network";
         if (cidr.find('/') != std::string::npos && b.family() == Poco::Net::IPAddress::IPv4) {
             const std::string pfx = cidr.substr(cidr.find('/') + 1);
-            if (!pfx.empty() && pfx.size() < 12 && pfx.find_first_not_of("0123456789") == std::string::npos)
-                EXPECT_LE(std::stol(pfx), 32L);
+            // Only a 1-3 digit decimal prefix within 0..32 can match at all.
+            EXPECT_TRUE(!pfx.empty() && pfx.size() <= 3 && pfx.find_first_not_of("0123456789") == std::string::npos &&
+                        std::stoi(pfx) <= 32) << "matched with a malformed prefix " << fuzz::show(pfx);
         }
     }
     // The LAN exemption is an empty list by default: nothing is exempt.
     EXPECT_FALSE(webdav::ipInAnyCidr("10.1.2.3", {}));
 }
 
-// Same code as http_bridge/include/client_ip.h, same defect: the prefix is
-// read with std::stoul and cast to `unsigned`, so 2^32+n wraps to /n and
-// trailing garbage is ignored ("0x8" reads as 0). Here it is worse than in
-// http_bridge: WEBDAV_IP_BIND_TRUSTED_CIDRS is the LAN exemption from the
-// session gate, so a typo'd "/4294967296" or "/0x8" exempts EVERY address and
-// silently turns the gate off. An out-of-range prefix should match nothing.
-TEST(Fuzz, DISABLED_KnownBug_CidrPrefixWrapsModulo2To32) {
-    EXPECT_FALSE(webdav::ipInAnyCidr("203.0.113.9", {"10.0.0.0/4294967296"}));   // == /0
-    EXPECT_FALSE(webdav::ipInAnyCidr("10.1.2.3", {"10.0.0.0/4294967304"}));      // == /8
-    EXPECT_FALSE(webdav::ipInAnyCidr("203.0.113.9", {"10.0.0.0/0x8"}));          // == /0
+// The prefix used to be read with std::stoul cast to `unsigned`, so 2^32+n
+// wrapped to /n and "0x8" read as 0 — a typo'd WEBDAV_IP_BIND_TRUSTED_CIDRS
+// entry exempted every address from the session gate. A malformed prefix now
+// matches nothing, and isValidCidr (used by HardeningConfig::fromEnv to refuse
+// startup) rejects it.
+TEST(Fuzz, CidrPrefixIsParsedStrictly) {
+    EXPECT_FALSE(webdav::ipInAnyCidr("203.0.113.9", {"10.0.0.0/4294967296"}));   // was /0
+    EXPECT_FALSE(webdav::ipInAnyCidr("10.1.2.3", {"10.0.0.0/4294967304"}));      // was /8
+    EXPECT_FALSE(webdav::ipInAnyCidr("203.0.113.9", {"10.0.0.0/0x8"}));          // was /0
+    for (const std::string bad : {"10.0.0.0/33", "10.0.0.0/", "10.0.0.0/-1", "10.0.0.0/ 8", "10.0.0.0/8x",
+                                  "10.0.0.0/0x8", "10.0.0.0/4294967304", "10.0.0.0/0008", "::/129", "fd00::/1000",
+                                  "not-an-ip", "", "/8"}) {
+        EXPECT_FALSE(webdav::isValidCidr(bad)) << fuzz::show(bad);
+        EXPECT_FALSE(webdav::ipInCidr("10.1.2.3", bad)) << fuzz::show(bad);
+    }
+    for (const std::string good : {"10.0.0.0/8", "10.0.0.0/0", "10.0.0.0/32", "127.0.0.1", "::1", "fd00::/8", "::/0"})
+        EXPECT_TRUE(webdav::isValidCidr(good)) << fuzz::show(good);
+    EXPECT_TRUE(webdav::ipInAnyCidr("10.1.2.3", {"10.0.0.0/8"}));
+    EXPECT_TRUE(webdav::ipInAnyCidr("fd00::5", {"fd00::/8"}));
 }
 
 TEST(Fuzz, SessionIpMatchIsReflexiveSymmetricAndFamilyStrict) {
@@ -651,16 +672,14 @@ TEST(Fuzz, EveryVerbAnswersAnUnauthenticatedHostileRequestWithAStatusAndNoConten
     LiveDoor door;
     const std::vector<std::string> verbs = {"GET", "HEAD", "PUT", "MKCOL", "DELETE", "PROPFIND", "PROPPATCH",
                                             "COPY", "MOVE", "LOCK", "UNLOCK", "OPTIONS", "BREW", "get"};
-    // NOT a bare "Basic" (Poco trims header values, so "Basic " is the same):
-    // it drops the connection — pinned in
-    // DISABLED_KnownBug_BareBasicAuthorizationDropsTheConnection.
-    const std::vector<std::string> auths = {"", "Basic x", "Basic =", "Basic !!!!", "Basic Zm9v",   // "foo": no colon
+    // A bare "Basic" (Poco trims "Basic " to it) used to drop the connection;
+    // see BareBasicAuthorizationIs401.
+    const std::vector<std::string> auths = {"", "Basic", "Basic x", "Basic =", "Basic !!!!", "Basic Zm9v",   // "foo": no colon
                                             "Basic Zm9vOmJhcg==",                               // "foo:bar"
                                             "Basic " + std::string(20000, 'A'), "Bearer x.y.z", "Digest username=x",
                                             "basic Zm9vOmJhcg=="};
     const int n = std::max(20, fuzz::iterations() / 2);
     std::map<std::string, std::set<int>> seen;   // verb -> statuses, for the failure message
-    int invalidEscape500 = 0;
     for (int i = 0; i < n; ++i) {
         const std::string verb = g.pick(verbs);
         const std::string uri = target(g);
@@ -694,10 +713,11 @@ TEST(Fuzz, EveryVerbAnswersAnUnauthenticatedHostileRequestWithAStatusAndNoConten
                           << fuzz::show(resp.substr(0, 200)) << ")";
         // No credential is valid here, so nothing may succeed except OPTIONS
         // (capability discovery is unauthenticated by design).
-        if (st == 500 && (!escapesValid(uri) || !escapesValid(dest))) {
-            ++invalidEscape500;   // pinned: DISABLED_KnownBug_InvalidPercentEscapeIs500
-            continue;
-        }
+        // A malformed escape is no longer exempt from the checks below: it used
+        // to be a 500 (InvalidPercentEscapeIs400). Poco tolerates one in the
+        // query, so it is not always a 400 — but it is never a 500.
+        if (!escapesValid(uri) || !escapesValid(dest))
+            EXPECT_NE(st, 500) << verb << " with a malformed escape";
         if (verb == "OPTIONS") {
             EXPECT_TRUE(st == 200 || st == 204 || st == 400 || st == 401) << "OPTIONS -> " << st;
         } else {
@@ -708,7 +728,6 @@ TEST(Fuzz, EveryVerbAnswersAnUnauthenticatedHostileRequestWithAStatusAndNoConten
         }
         EXPECT_EQ(resp.find("<D:href>"), std::string::npos) << "an unauthenticated answer listed resources";
     }
-    std::cout << "[fuzz] answers that were the pinned invalid-escape 500: " << invalidEscape500 << "\n";
     // The door is still up after all of that.
     const int st = statusOf(door.send("OPTIONS / HTTP/1.1\r\nHost: acme-drive.example.com\r\nConnection: close\r\n\r\n"));
     EXPECT_TRUE(st == 200 || st == 204) << "door no longer answers OPTIONS: " << st;
@@ -716,37 +735,31 @@ TEST(Fuzz, EveryVerbAnswersAnUnauthenticatedHostileRequestWithAStatusAndNoConten
 
 
 // Every verb builds Poco::URI(request.getURI()) — and COPY/MOVE also
-// Poco::URI(Destination) — BEFORE it authenticates, and Poco::URI throws Poco::SyntaxException on a malformed
-// percent-escape ("/a%zz", "/%", "/a%2"). Nothing in the handler catches it, so
-// Poco's connection loop answers 500 Internal Server Error — to an anonymous
-// client, for a client error, and the escaped exception is logged as a server
-// fault. Should be 400 (or 401: authentication first).
-TEST(Fuzz, DISABLED_KnownBug_InvalidPercentEscapeIs500) {
+// Poco::URI(Destination) — before it authenticates, and Poco::URI throws on a
+// malformed percent-escape ("/a%zz", "/%", "/a%2"). Uncaught, that was a 500 to
+// an anonymous client. handleRequest now parses both first and answers 400.
+TEST(Fuzz, InvalidPercentEscapeIs400) {
     LiveDoor door;
     for (const std::string verb : {"GET", "PUT", "DELETE", "PROPFIND", "PROPPATCH", "LOCK", "MKCOL"}) {
         for (const std::string uri : {"/a%zz", "/%", "/a%2"}) {
             const int st = statusOf(door.send(verb + " " + uri +
                                               " HTTP/1.1\r\nHost: acme-drive.example.com\r\n"
                                               "Content-Length: 0\r\nConnection: close\r\n\r\n"));
-            EXPECT_TRUE(st == 400 || st == 401) << verb << " " << uri << " -> " << st;
+            EXPECT_EQ(st, 400) << verb << " " << uri << " -> " << st;
         }
     }
     for (const std::string verb : {"COPY", "MOVE"}) {
         const int st = statusOf(door.send(verb + " /a HTTP/1.1\r\nHost: acme-drive.example.com\r\n"
                                                  "Destination: http://acme-drive.example.com/b%zz\r\n"
                                                  "Content-Length: 0\r\nConnection: close\r\n\r\n"));
-        EXPECT_TRUE(st == 400 || st == 401) << verb << " with a malformed Destination -> " << st;
+        EXPECT_EQ(st, 400) << verb << " with a malformed Destination -> " << st;
     }
 }
 
-// authenticateUser: `if (auth_header.substr(0, 5) == "Basic")` then
-// `auth_header.substr(6)`. For the header "Authorization: Basic" (exactly five
-// characters — and "Basic " is the same, Poco trims header values) substr(6)
-// throws std::out_of_range, which is not a Poco exception:
-// the request gets NO response at all, the connection is simply closed. Any
-// anonymous client can do it, on every authenticated verb. It should be a 401
-// challenge like any other unusable credential.
-TEST(Fuzz, DISABLED_KnownBug_BareBasicAuthorizationDropsTheConnection) {
+// authenticateUser used to call auth_header.substr(6) on "Basic" (five
+// characters; Poco trims "Basic " to it), which threw std::out_of_range: the
+// request got NO response and the connection closed. It is now a 401.
+TEST(Fuzz, BareBasicAuthorizationIs401) {
     LiveDoor door;
     for (const std::string verb : {"GET", "PUT", "DELETE", "PROPFIND", "LOCK", "MKCOL"}) {
         const std::string resp = door.send(verb + " /x HTTP/1.1\r\nHost: acme-drive.example.com\r\n"

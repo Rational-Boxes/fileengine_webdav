@@ -93,6 +93,19 @@ TEST_F(LDAPAuthenticatorTest, TenantRoleBaseScopesToTheTenantsOwnOu) {
               webdav::LDAPAuthenticator::tenantRoleBase("other", "ou=tenants,dc=example,dc=com"));
 }
 
+// The tenant is RDN-escaped (RFC 4514) before it goes into the DN, so no tenant
+// string can add, close or re-scope an RDN ("x,ou=other" stays one value).
+TEST_F(LDAPAuthenticatorTest, TenantRoleBaseEscapesTheTenantAsOneRdnValue) {
+    EXPECT_EQ("ou=x\\,ou\\=other,ou=tenants,dc=example,dc=com",
+              webdav::LDAPAuthenticator::tenantRoleBase("x,ou=other", "ou=tenants,dc=example,dc=com"));
+    EXPECT_EQ("a\\+b\\\"c\\\\d\\<e\\>f\\;g", webdav::LDAPAuthenticator::escapeDnValue("a+b\"c\\d<e>f;g"));
+    EXPECT_EQ("\\#x", webdav::LDAPAuthenticator::escapeDnValue("#x"));
+    EXPECT_EQ("\\ x\\ ", webdav::LDAPAuthenticator::escapeDnValue(" x "));
+    EXPECT_EQ("a\\00b\\0ac", webdav::LDAPAuthenticator::escapeDnValue(std::string("a\0b\nc", 5)));
+    EXPECT_EQ("acme_2", webdav::LDAPAuthenticator::escapeDnValue("acme_2"));
+    EXPECT_EQ("x#y", webdav::LDAPAuthenticator::escapeDnValue("x#y"));   // '#' is special only first
+}
+
 // Without a tenant there is no scoped base to build. The caller must not treat
 // that as licence to search the whole directory for a tenant-bound credential.
 TEST_F(LDAPAuthenticatorTest, TenantRoleBaseIsEmptyWithoutBothParts) {

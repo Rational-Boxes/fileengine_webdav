@@ -402,7 +402,30 @@ std::string LDAPAuthenticator::extractTenantFromUserDN(const std::string& user_d
 std::string LDAPAuthenticator::tenantRoleBase(const std::string& tenant,
                                               const std::string& tenant_base) {
     if (tenant.empty() || tenant_base.empty()) return "";
-    return "ou=" + tenant + "," + tenant_base;
+    return "ou=" + escapeDnValue(tenant) + "," + tenant_base;
+}
+
+std::string LDAPAuthenticator::escapeDnValue(const std::string& value) {
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        const bool special = c == ',' || c == '+' || c == '"' || c == '\\' || c == '<' || c == '>' ||
+                             c == ';' || c == '=' || (i == 0 && (c == '#' || c == ' ')) ||
+                             (i + 1 == value.size() && c == ' ');
+        if (c < 0x20 || c == 0x7F) {
+            out += '\\';
+            out += hex[c >> 4];
+            out += hex[c & 0xF];
+        } else if (special) {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    return out;
 }
 
 // Group -> core role, applied on EVERY way out of extractRolesFromGroups.
